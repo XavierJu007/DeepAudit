@@ -46,6 +46,7 @@ from app.services.audit_engine.blind_repro.config_and_redaction import (
     build_blind_finding_brief,
     redact_blind_repro_payload,
     redact_transcript_entry,
+    sanitize_live_verification_for_response,
 )
 from app.services.audit_engine.blind_repro.session_runner import (
     _apply_session_to_request,
@@ -88,6 +89,7 @@ from app.services.audit_engine.live_authz.seed_pkg.db_sessions import (
     _seed_generic_sql_sessions,
 )
 from app.services.audit_engine.live_authz.seed_pkg.http_auth import (
+    _attempt_http_register,
     _build_login_payload_candidates,
     _extract_auth_paths,
     _extract_login_credentials,
@@ -299,6 +301,19 @@ def test_fuzz_lock_same_origin_url_rejects_pivots_and_malformed() -> None:
         assert fp.username is None and fp.password is None and "@" not in fp.netloc
         assert not any(c in locked for c in ("\r", "\n", "\x00"))
 
+    # Explicit port 0 is always rejected (not treated as default port 80/443).
+    for zero_base, zero_target in (
+        ("http://example.com", "http://example.com:0/foo"),
+        ("https://example.com", "https://example.com:0/foo"),
+        ("http://example.com", "http://example.com:00/foo"),
+        ("http://example.com:0", "/foo"),
+        ("https://example.com:0", "/foo"),
+    ):
+        locked_zero, err_zero = _lock_same_origin_url(zero_base, zero_target)
+        assert locked_zero is None and err_zero, (
+            f"expected port-0 block for base={zero_base!r} target={zero_target!r}, got {locked_zero!r}"
+        )
+
     # Default port equivalence (explicit :443 on https / :80 on http).
     locked_https, err_https = _lock_same_origin_url(
         "https://app.example.test", "https://app.example.test:443/v1/ok"
@@ -447,6 +462,9 @@ async def test_fuzz_execute_blind_http_burst_guards_and_aggregation() -> None:
     for bad_path in (
         "https://evil.example/api/redeem",
         "/logout",
+        "/api/%6cogout",
+        "/api/%256cogout",
+        "/api/v1/foo%2f..%2frevoke",
         "/api/v1/sign-out/",
         "/users/reset-password",
         "/api/v1/foo/../revoke",
@@ -503,7 +521,52 @@ def test_fuzz_curl_and_raw_http_step_parser() -> None:
         "cookies": None,
     }
 
-    # Fuzz valid curl commands (using header values without '/' so URL regex matches target URL).
+    # Regression tests: option args with '/' and escaped quotes in -d "..." never corrupt parsing.
+    accept_hdr = _parse_deterministic_step_request(
+        {"poc_script": "curl -H 'Accept: application/json' https://example.com/api/items"}, {}
+    )
+    assert accept_hdr == {
+        "method": "GET",
+        "path": "/api/items",
+        "headers": {"Accept": "application/json"},
+        "params": None,
+        "body": None,
+        "cookies": None,
+    }
+    slash_in_data = _parse_deterministic_step_request(
+        {"poc_script": 'curl -d \'{"a":"x/y"}\' https://example.com/api/login'}, {}
+    )
+    assert slash_in_data == {
+        "method": "POST",
+        "path": "/api/login",
+        "headers": None,
+        "params": None,
+        "body": {"a": "x/y"},
+        "cookies": None,
+    }
+    escaped_quotes = _parse_deterministic_step_request(
+        {"poc_script": r'curl -X POST -d "{\"a\":1}" https://example.com/api'}, {}
+    )
+    assert escaped_quotes == {
+        "method": "POST",
+        "path": "/api",
+        "headers": None,
+        "params": None,
+        "body": {"a": 1},
+        "cookies": None,
+    }
+    skipped_opt_url = _parse_deterministic_step_request(
+        {"poc_script": "curl -u admin:p/w -b 'sid=/foo' --url=https://example.com/api/me"}, {}
+    )
+    assert skipped_opt_url is not None and skipped_opt_url["path"] == "/api/me"
+    assert (
+        _parse_deterministic_step_request(
+            {"poc_script": "curl -X GET 'unclosed https://example.com/api"}, {}
+        )
+        is None
+    )
+
+    # Fuzz valid curl commands including header values with '/' and line continuations.
     for _ in range(200):
         method = rng.choice(methods)
         seg = _rand_token(rng, 3, 10)
@@ -586,6 +649,8 @@ def test_fuzz_runtime_state_extraction_and_template_substitution() -> None:
     assert _extract_json_dot_path(payload, "data.items.-1.id") is None
     assert _extract_json_dot_path(payload, "data..items.0.id") is None
     assert _extract_json_dot_path(payload, "") is None
+    assert _extract_json_dot_path([1, 2], "²") is None
+    assert _extract_json_dot_path([1, 2], "٣") is None
 
     # Fuzz _extract_runtime_state with nested JSON, headers, set_cookies, and bad regexes.
     bad_regexes = ("[unclosed", "(?P<bad", "*invalid", "a{9,1}")
@@ -622,6 +687,28 @@ def test_fuzz_runtime_state_extraction_and_template_substitution() -> None:
         assert values["tr_re"] == f"tr_{oid}"
         assert "bool_skip" not in values and "miss" not in values and "bad" not in values
         assert sid in secrets_found and csrf in secrets_found and tok in secrets_found
+
+    # Expired/deleted cookies and cookie attribute names are ignored in _extract_runtime_state.
+    exp_cookies, exp_headers, exp_values, exp_secrets = _extract_runtime_state(
+        _ok_resp(
+            200,
+            set_cookies=[
+                "sid=deleted; Max-Age=0; Path=/",
+                "old=abc123456; Max-Age=-1; Path=/",
+                "zero2=xyz987654; Max-Age=00; Path=/",
+                "gone=deleted; Path=/",
+                'qdel="deleted"; Path=/',
+                "Path=/; HttpOnly",
+                "Secure=1; SameSite=Lax",
+                "csrf_bad=deleted; Path=/",
+                "live=valid_cookie_999; Max-Age=3600; Path=/; HttpOnly",
+            ],
+        )
+    )
+    assert exp_cookies == {"live": "valid_cookie_999"}
+    assert exp_headers == {}
+    assert exp_values == {"live": "valid_cookie_999"}
+    assert exp_secrets == ["valid_cookie_999"]
 
     # Single-pass substitution prevents recursive template expansion bombs.
     vals = {"a": "{{b}}", "b": "{{a}}", "id": "42"}
@@ -751,6 +838,10 @@ async def test_chain_state_multi_step_auth_and_unauth_transitions_matrix() -> No
                 assert chain_state["cookies"]["sid"] == minted_cookie
                 assert chain_state["headers"]["X-CSRF-Token"] == minted_csrf
                 assert chain_state["headers"]["Authorization"] == f"Bearer {minted_bearer}"
+                assert chain_state["values"]["sid"] == minted_cookie
+                assert chain_state["values"]["csrf_token"] == minted_csrf
+                assert chain_state["values"]["token"] == minted_bearer
+                assert chain_state["values"]["access_token"] == minted_bearer
             else:
                 assert seen_calls[-1]["cookies"] == {"sid": minted_cookie}
                 assert seen_calls[-1]["headers"]["X-CSRF-Token"] == minted_csrf
@@ -771,6 +862,63 @@ async def test_chain_state_multi_step_auth_and_unauth_transitions_matrix() -> No
                 "GET", "/public-decoy", effective_role="user_b"
             )
             assert fresh_state["cookies"] == {} and fresh_state["headers"] == {}
+            assert fresh_state["values"] == {}
+
+    # Non-auth values can still be extracted during update_auth=False without clobbering auth keys.
+    decoy_state: dict[str, Any] = {
+        "cookies": {"sid": "real_sid_1234", "custom_ck": "real_ck_1234"},
+        "headers": {"Authorization": "Bearer real_tok_1234", "X-CSRF-Token": "real_csrf_1234"},
+        "values": {
+            "sid": "real_sid_1234",
+            "custom_ck": "real_ck_1234",
+            "token": "real_tok_1234",
+            "access_token": "real_tok_1234",
+            "auth_token": "real_tok_1234",
+            "csrf_token": "real_csrf_1234",
+        },
+    }
+    decoy_secrets: list[str] = []
+
+    class _DecoyValueInner:
+        base_url = "http://127.0.0.1:18080"
+
+        async def probe_http(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            return _ok_resp(
+                200,
+                headers={"X-CSRF-Token": "decoy_csrf_9999", "X-Access-Token": "decoy_xat_9999"},
+                set_cookies=["sid=decoy_sid_9999; Path=/", "custom_ck=decoy_ck_9999; Path=/"],
+                body=json.dumps(
+                    {
+                        "data": {
+                            "access_token": "decoy_tok_9999",
+                            "csrf_token": "decoy_csrf_9999",
+                            "order_id": "ord-42",
+                        }
+                    }
+                ),
+            )
+
+    p_decoy = _ChainStateTransport(
+        _DecoyValueInner(),
+        decoy_state,
+        decoy_secrets,
+        allow_chain_auth=True,
+        step_role="user_a",
+        has_sessions=True,
+    )
+    await p_decoy.probe_http_with_role("GET", "/decoy", effective_role="unauth")
+    assert decoy_state["values"]["sid"] == "real_sid_1234"
+    assert decoy_state["values"]["custom_ck"] == "real_ck_1234"
+    assert decoy_state["values"]["token"] == "real_tok_1234"
+    assert decoy_state["values"]["access_token"] == "real_tok_1234"
+    assert decoy_state["values"]["auth_token"] == "real_tok_1234"
+    assert decoy_state["values"]["csrf_token"] == "real_csrf_1234"
+    assert "x_access_token" not in decoy_state["values"]
+    assert "data.access_token" not in decoy_state["values"]
+    assert "data.csrf_token" not in decoy_state["values"]
+    assert decoy_state["values"]["order_id"] == "ord-42"
+    assert "decoy_tok_9999" in decoy_secrets and "decoy_sid_9999" in decoy_secrets
 
     # End-to-end composite chain verification (zero real sockets) + secret scrubbing + immutability.
     recorded: list[dict[str, Any]] = []
@@ -1240,6 +1388,31 @@ def test_fuzz_secret_scrubbing_and_source_leak_stripping() -> None:
     assert tok not in json.dumps(scrubbed_chain) and pw not in json.dumps(scrubbed_chain)
     assert scrubbed_chain["n"] == 42
 
+    # URL-encoded extra secrets (quote and quote_plus) and staging_url credentials are redacted.
+    url_secret = "p@ss/word 123"
+    q_secret = urllib.parse.quote(url_secret, safe="")
+    qp_secret = urllib.parse.quote_plus(url_secret)
+    scrubbed_url_sec = _redact_text_secrets(
+        f"raw={url_secret} q={q_secret} qp={qp_secret} slash=p%40ss%2Fword123",
+        (url_secret, "p@ss/word123"),
+    )
+    for leaked in (url_secret, q_secret, qp_secret, "p%40ss%2Fword123"):
+        assert leaked not in scrubbed_url_sec
+
+    sanitized_cfg = sanitize_live_verification_for_response(
+        {
+            "mode": "external_staging",
+            "staging_url": "https://user:s3cr3tPass@staging.example.test?token=ghp_1234567890abcdef",
+        }
+    )
+    assert sanitized_cfg is not None
+    assert "s3cr3tPass" not in str(sanitized_cfg["staging_url"])
+    assert "ghp_1234567890abcdef" not in str(sanitized_cfg["staging_url"])
+    clean_cfg = sanitize_live_verification_for_response(
+        {"mode": "external_staging", "staging_url": "https://staging.example.test:8443"}
+    )
+    assert clean_cfg is not None and clean_cfg["staging_url"] == "https://staging.example.test:8443"
+
     # Cookie & mapping helpers handle empty/weird inputs cleanly.
     assert _redact_cookie_string("") == ""
     assert _redact_body_text('{"ok": true}') == '{"ok": true}'
@@ -1303,6 +1476,16 @@ def test_fuzz_seed_sql_js_py_parsers_malformed_and_roundtrip(tmp_path: Path) -> 
         ["x"],
     ]
     assert _split_sql_values_tuples("('unclosed", 0) == []
+    assert _split_sql_values_tuples("('alice', bcrypt('secret123'))", 0) == [["alice", None]]
+    assert _split_sql_values_tuples("('alice', 'secret123' || 'extra')", 0) == [["alice", None]]
+    assert _split_sql_values_tuples("('alice', ('nested'))", 0) == [["alice", None]]
+    assert (
+        _parse_sql_seed_accounts(
+            "INSERT INTO users (username, password) VALUES ('alice', bcrypt('secret123'));",
+            "bcrypt.sql",
+        )
+        == []
+    )
 
     # Valid multi-row SQL inserts with schema prefix, {noop}, bcrypt hash rejection, role flags.
     sql_doc = """
@@ -1615,6 +1798,9 @@ def test_fuzz_http_auth_and_db_seeding_guards() -> None:
         [
             "sid=YWJj==; Path=/; HttpOnly",
             "old=xyz; Max-Age=0; Path=/",
+            "neg=xyz; Max-Age=-1; Path=/",
+            "neg2=xyz; max-age=-3600; HttpOnly",
+            "zero2=xyz; Max-Age=00; Path=/",
             "gone=deleted; Path=/",
             "n=null; Path=/",
             "empty=; Path=/",
@@ -1624,12 +1810,14 @@ def test_fuzz_http_auth_and_db_seeding_guards() -> None:
     )
     assert jar == {"sid": "YWJj=="}
 
-    # _extract_login_credentials rejects errors, guards, bad envelopes, and bad tokens.
+    # _extract_login_credentials rejects errors, guards, bad envelopes, bool codes, and bad tokens.
     bad_resps = (
         _ok_resp(0, body='{"token":"valid_token_1234"}'),
         _ok_resp(401, body='{"token":"valid_token_1234"}'),
         _ok_resp(200, body='{"token":"valid_token_1234"}', error="timeout"),
         _ok_resp(200, body='{"code":500,"token":"valid_token_1234"}'),
+        _ok_resp(200, body='{"code":false,"token":"should_not_extract_1234"}'),
+        _ok_resp(200, body='{"code":true,"token":"should_not_extract_1234"}'),
         _ok_resp(200, body='{"success":false,"token":"valid_token_1234"}'),
         _ok_resp(200, body='{"ok":false,"token":"valid_token_1234"}'),
         _ok_resp(200, body='{"token":"short"}'),
@@ -1648,6 +1836,21 @@ def test_fuzz_http_auth_and_db_seeding_guards() -> None:
     )
     for bad in bad_resps:
         assert _extract_login_credentials(bad) == ({}, {}, None)
+
+    # _attempt_http_register also rejects boolean code=false (False == 0).
+    class _BoolCodeRegisterStack:
+        def _probe_http_sync(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del args, kwargs
+            return _ok_resp(200, body='{"code":false,"user":{"id":7}}')
+
+    assert _attempt_http_register(
+        _BoolCodeRegisterStack(), ("/register",), "alice", "Pw12345!"
+    ) == (
+        False,
+        None,
+        {},
+        {},
+    )
 
     tok = _rand_token(rng, 16, 24)
     hdrs, cks, uid = _extract_login_credentials(

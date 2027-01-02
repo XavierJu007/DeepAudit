@@ -25,11 +25,9 @@ from ..blackboard.models import CandidateFinding
 logger = logging.getLogger("app.services.audit_engine.blind_reproducer")
 
 
-
 _ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
-
 
 
 _BURST_ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
@@ -37,9 +35,7 @@ _BURST_ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
 )
 
 
-
 _MAX_BURST_CONCURRENCY = 20
-
 
 
 _BURST_FORBIDDEN_PATH_RE = re.compile(
@@ -51,12 +47,10 @@ _BURST_FORBIDDEN_PATH_RE = re.compile(
 )
 
 
-
 _RACE_VULN_TYPE_RE = re.compile(
     r"(?:race|toctou|double[-_ ]?spend|coupon|concurrency|state[-_ ]?machine)",
     re.IGNORECASE,
 )
-
 
 
 _DIRECT_PASS_AUTHZ_VERDICTS: frozenset[str] = frozenset(
@@ -69,7 +63,6 @@ _DIRECT_PASS_AUTHZ_VERDICTS: frozenset[str] = frozenset(
         "unauth_leak",
     }
 )
-
 
 
 _METADATA_HOSTS: frozenset[str] = frozenset(
@@ -86,33 +79,25 @@ _METADATA_HOSTS: frozenset[str] = frozenset(
 )
 
 
-
 _TRUTHY_ENV: frozenset[str] = frozenset({"1", "true", "yes"})
-
 
 
 _MAX_BODY_PREVIEW_CHARS = 3500
 
 
-
 _MAX_RESPONSE_BYTES = 32_768
-
 
 
 _MAX_ENRICH_FILES = 8
 
 
-
 _MAX_ENRICH_FILE_BYTES = 16_384
-
 
 
 _MAX_STAGING_CRED_KEYS = 32
 
 
-
 _MAX_STAGING_CRED_VAL_CHARS = 4096
-
 
 
 _SKIP_SCAN_DIRS: frozenset[str] = frozenset(
@@ -130,7 +115,6 @@ _SKIP_SCAN_DIRS: frozenset[str] = frozenset(
 )
 
 
-
 _IGNORED_UNTRUSTED_INFRA: frozenset[str] = frozenset(
     {
         "docker-compose.yml",
@@ -142,9 +126,7 @@ _IGNORED_UNTRUSTED_INFRA: frozenset[str] = frozenset(
 )
 
 
-
 _ALLOWED_ROLE_CREDENTIAL_KEYS: frozenset[str] = frozenset({"admin", "user_a", "user_b"})
-
 
 
 _SENSITIVE_KEY_RE = re.compile(
@@ -157,14 +139,12 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 
 
-
 _SENSITIVE_KV_TEXT_RE = re.compile(
     r"""(?i)((?:["']?(?:password|passwd|pwd|secret|token|access_token|refresh_token|"""
     r"""id_token|jwt|api_key|apikey|authorization|proxy-authorization|x-api-token|"""
     r"""x-session-token|cookie|set-cookie|jsessionid|session_id)["']?\s*[:=]\s*)(?:["']?))"""
     r"""((?:(?:Bearer|Basic|Token|Digest)\s+)?(?:(?:[^\s"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\](?=$|["'\s,&;}\]])|(?:\[REDACTED(?:\s+len=\d+)?\]|[^"'\s,&;}\]])+))"""
 )
-
 
 
 _ALREADY_REDACTED_VALUE_RE = re.compile(
@@ -176,16 +156,13 @@ _ALREADY_REDACTED_VALUE_RE = re.compile(
 )
 
 
-
 _REDACTED_LEN_NORM_RE = re.compile(
     r"(?:(?P<scheme>(?i:Bearer|Basic|Token|Digest))\s+)?"
     r"(?:[^\s\"']{0,3}\.\.\.)?\[REDACTED(?:\s+len=\d+)?\]"
 )
 
 
-
 _AUTH_SCHEME_RE = re.compile(r"^(Bearer|Basic|Token|Digest)\s+(.+)$", re.IGNORECASE)
-
 
 
 _HARVEST_LOGIN_PATH_RE = re.compile(
@@ -194,12 +171,10 @@ _HARVEST_LOGIN_PATH_RE = re.compile(
 )
 
 
-
 _HARVEST_ADMIN_USER_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:admin|superadmin|root)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
-
 
 
 _HOST_PATH_RE = re.compile(
@@ -207,7 +182,6 @@ _HOST_PATH_RE = re.compile(
     r"/tmp/deepaudit|/tmp/shadowlens|/workspace)/[^\s\"'`<>)\]},;]+|"
     r"[A-Za-z]:\\[^\s\"'`<>)\]},;]+)"
 )
-
 
 
 _SOURCE_FILE_LINE_RE = re.compile(
@@ -219,7 +193,6 @@ _SOURCE_FILE_LINE_RE = re.compile(
 )
 
 
-
 _FILE_WITH_LINE_RE = re.compile(
     r"(?<!://)(?<![A-Za-z0-9_./\\-])"
     r"[A-Za-z0-9_.-]+\."
@@ -229,20 +202,16 @@ _FILE_WITH_LINE_RE = re.compile(
 )
 
 
-
 _LINE_REF_RE = re.compile(
     r"(?:\blines?\s+\d+(?:\s*[-–]\s*\d+)?\b|\bL\d+(?:-L?\d+)?\b|第\s*\d+(?:\s*[-–]\s*\d+)?\s*行)",
     re.IGNORECASE,
 )
 
 
-
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
-
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-
 
 
 _GENERIC_EVIDENCE_WORDS: frozenset[str] = frozenset(
@@ -357,7 +326,6 @@ _GENERIC_EVIDENCE_WORDS: frozenset[str] = frozenset(
 )
 
 
-
 _GENERIC_BARE_BODY_RE = re.compile(
     r"^(?:ok|pong|healthy|alive|success|hello(?:\s+world)?|\{\s*\}|\[\s*\]|"
     r'\{\s*"(?:status|msg|message|code|result|ok)"\s*:\s*'
@@ -366,7 +334,6 @@ _GENERIC_BARE_BODY_RE = re.compile(
     r'(?:"?(?:ok|success|healthy|pong|200|true)"?|\d+))*\s*\})$',
     re.IGNORECASE,
 )
-
 
 
 _HIGH_RISK_INJECTION_TYPES: frozenset[str] = frozenset(
@@ -381,11 +348,9 @@ _HIGH_RISK_INJECTION_TYPES: frozenset[str] = frozenset(
 )
 
 
-
 def is_private_staging_env_allowed() -> bool:
     """Return True when SHADOWLENS_ALLOW_PRIVATE_STAGING is explicitly enabled."""
     return os.environ.get("SHADOWLENS_ALLOW_PRIVATE_STAGING", "").strip().lower() in _TRUTHY_ENV
-
 
 
 def _check_ip_allowed(
@@ -410,7 +375,6 @@ def _check_ip_allowed(
             f"Staging URL resolves to private/loopback address ({ip_text}); "
             "set allow_private_staging=True or SHADOWLENS_ALLOW_PRIVATE_STAGING=1 to permit"
         )
-
 
 
 def _resolve_and_validate_staging_url(
@@ -494,7 +458,6 @@ def _resolve_and_validate_staging_url(
     return f"{scheme}://{netloc}{norm_path}", resolved_ips
 
 
-
 def validate_staging_url(
     url: str,
     *,
@@ -508,7 +471,6 @@ def validate_staging_url(
         resolver=resolver,
     )
     return normalized
-
 
 
 def _validate_kv_dict(
@@ -534,7 +496,6 @@ def _validate_kv_dict(
             raise ValueError(f"Control character forbidden in {field_name} key/value: {ks!r}")
         cleaned[ks] = vs
     return cleaned or None
-
 
 
 class RoleCredentialSpec(BaseModel):
@@ -593,7 +554,6 @@ class RoleCredentialSpec(BaseModel):
                 "RoleCredentialSpec requires at least one of password, headers, or cookies"
             )
         return self
-
 
 
 def _default_trigger_severities() -> list[Literal["critical", "high", "medium", "low"]]:
@@ -661,7 +621,6 @@ class LiveVerificationConfig(BaseModel):
         if self.mode == "external_staging" and not self.staging_url:
             raise ValueError("staging_url is required when mode is 'external_staging'")
         return self
-
 
 
 def serialize_live_verification_for_storage(
@@ -732,7 +691,6 @@ def serialize_live_verification_for_storage(
     return stored
 
 
-
 def deserialize_live_verification_from_storage(
     raw: dict[str, Any] | LiveVerificationConfig | None,
 ) -> LiveVerificationConfig:
@@ -778,7 +736,6 @@ def deserialize_live_verification_from_storage(
     return LiveVerificationConfig.model_validate(data)
 
 
-
 def sanitize_live_verification_for_response(
     raw: dict[str, Any] | LiveVerificationConfig | None,
 ) -> dict[str, Any] | None:
@@ -789,7 +746,9 @@ def sanitize_live_verification_for_response(
         configured_roles = sorted(raw.role_credentials.keys()) if raw.role_credentials else []
         return {
             "mode": raw.mode,
-            "staging_url": raw.staging_url,
+            "staging_url": redact_secrets(raw.staging_url)
+            if isinstance(raw.staging_url, str)
+            else raw.staging_url,
             "allow_private_staging": bool(raw.allow_private_staging),
             "trigger_severities": list(raw.trigger_severities),
             "allow_dependency_cache": bool(raw.allow_dependency_cache),
@@ -831,13 +790,14 @@ def sanitize_live_verification_for_response(
         or raw.get("role_credentials_encrypted")
         or raw.get("has_role_credentials")
     )
+    raw_staging_url = raw.get("staging_url")
     return {
         "mode": raw.get("mode", "disabled"),
-        "staging_url": raw.get("staging_url"),
+        "staging_url": redact_secrets(raw_staging_url)
+        if isinstance(raw_staging_url, str)
+        else raw_staging_url,
         "allow_private_staging": bool(raw.get("allow_private_staging", False)),
-        "trigger_severities": list(
-            raw.get("trigger_severities") or ["critical", "high", "medium"]
-        ),
+        "trigger_severities": list(raw.get("trigger_severities") or ["critical", "high", "medium"]),
         "allow_dependency_cache": bool(raw.get("allow_dependency_cache", False)),
         "max_steps_per_finding": int(raw.get("max_steps_per_finding", 6)),
         "enable_enrichment_retry": bool(raw.get("enable_enrichment_retry", True)),
@@ -845,7 +805,6 @@ def sanitize_live_verification_for_response(
         "has_role_credentials": has_role_creds,
         "configured_roles": configured_roles,
     }
-
 
 
 def strip_live_verification_secrets(agent_config: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -877,7 +836,6 @@ def strip_live_verification_secrets(agent_config: dict[str, Any] | None) -> dict
     return cleaned
 
 
-
 def redact_secret_value(value: str) -> str:
     """Redact a sensitive value while preserving safe scheme/prefix and length hints."""
     raw = str(value or "")
@@ -895,7 +853,6 @@ def redact_secret_value(value: str) -> str:
     if len(raw) <= 8:
         return f"[REDACTED len={len(raw)}]"
     return f"{raw[:3]}...[REDACTED len={len(raw)}]"
-
 
 
 def _redact_cookie_string(value: str, *, is_set_cookie: bool = False) -> str:
@@ -921,16 +878,21 @@ def _redact_cookie_string(value: str, *, is_set_cookie: bool = False) -> str:
     return "; ".join(redacted_parts)
 
 
-
 def _scrub_extra_secrets(text: str, extra_secrets: Sequence[str]) -> str:
     out = text
     for secret in sorted(
         {str(s) for s in extra_secrets if s and len(str(s)) >= 4}, key=len, reverse=True
     ):
+        placeholder = f"[REDACTED len={len(secret)}]"
         if secret in out:
-            out = out.replace(secret, f"[REDACTED len={len(secret)}]")
+            out = out.replace(secret, placeholder)
+        for encoded in (
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+        ):
+            if len(encoded) >= 6 and encoded != secret and encoded in out:
+                out = out.replace(encoded, placeholder)
     return out
-
 
 
 def _redact_text_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -952,7 +914,6 @@ def _redact_text_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
         out,
     )
     return redact_secrets(out)
-
 
 
 def _redact_cookie_header_value(key_lower: str, value: Any) -> Any:
@@ -1002,7 +963,6 @@ def _redact_mapping(mapping: dict[str, Any], extra_secrets: Sequence[str] = ()) 
     return out
 
 
-
 def _redact_json_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
     if isinstance(value, dict):
         return _redact_mapping(value, extra_secrets)
@@ -1011,7 +971,6 @@ def _redact_json_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
     if isinstance(value, str):
         return _redact_text_secrets(value, extra_secrets)
     return value
-
 
 
 def _redact_canary_hits(
@@ -1040,7 +999,6 @@ def _redact_canary_hits(
             clean["token_matched"] = True
         redacted.append(clean)
     return redacted
-
 
 
 def redact_transcript_entry(
@@ -1085,7 +1043,6 @@ def redact_transcript_entry(
     return copied
 
 
-
 def redact_blind_repro_payload(
     payload: dict[str, Any] | None,
     *,
@@ -1112,7 +1069,6 @@ def redact_blind_repro_payload(
     return out
 
 
-
 def _extract_attr(finding: Any, *names: str, default: Any = None) -> Any:
     for name in names:
         if isinstance(finding, dict):
@@ -1122,7 +1078,6 @@ def _extract_attr(finding: Any, *names: str, default: Any = None) -> Any:
         if val is not None:
             return val
     return default
-
 
 
 def _collect_forbidden_source_literals(finding: Any) -> tuple[list[str], list[str]]:
@@ -1178,7 +1133,6 @@ def _collect_forbidden_source_literals(finding: Any) -> tuple[list[str], list[st
     return uniq_paths, uniq_snippets
 
 
-
 def _strip_source_leaks(
     text: str,
     *,
@@ -1208,7 +1162,6 @@ def _strip_source_leaks(
     cleaned = _FILE_WITH_LINE_RE.sub("[REDACTED_SOURCE_REF]", cleaned)
     cleaned = _LINE_REF_RE.sub("[REDACTED_LINE]", cleaned)
     return cleaned.strip()
-
 
 
 def build_blind_finding_brief(finding: CandidateFinding | dict[str, Any] | Any) -> dict[str, Any]:
@@ -1275,7 +1228,6 @@ def build_blind_finding_brief(finding: CandidateFinding | dict[str, Any] | Any) 
     }
 
 
-
 def _parse_json_object(raw_text: str) -> dict[str, Any] | None:
     text = str(raw_text or "").strip()
     if not text:
@@ -1297,4 +1249,3 @@ def _parse_json_object(raw_text: str) -> dict[str, Any] | None:
         except ValueError:
             return None
     return None
-

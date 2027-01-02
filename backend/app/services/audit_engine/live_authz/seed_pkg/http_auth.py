@@ -183,7 +183,7 @@ def _parse_set_cookies(set_cookies: Sequence[str]) -> dict[str, str]:
         raw_text = str(raw or "")
         if not raw_text:
             continue
-        if re_mod.search(r";\s*max-age\s*=\s*0(?:\s*;|$)", raw_text, re_mod.IGNORECASE):
+        if re_mod.search(r";\s*max-age\s*=\s*(?:-\d+|0+)(?:\s*;|$)", raw_text, re_mod.IGNORECASE):
             continue
         first = raw_text.split(";", 1)[0].strip()
         if "=" not in first:
@@ -233,7 +233,9 @@ def _extract_login_credentials(
             parsed = None
         if isinstance(parsed, dict):
             code = parsed.get("code")
-            if code is not None and code not in {0, 200, 201, "0", "200", "201"}:
+            if code is not None and (
+                isinstance(code, bool) or code not in {0, 200, 201, "0", "200", "201"}
+            ):
                 return ({}, {}, None)
             if parsed.get("success") is False or parsed.get("ok") is False:
                 return ({}, {}, None)
@@ -444,7 +446,9 @@ def _attempt_http_register(
                     parsed = None
                 if isinstance(parsed, dict):
                     code = parsed.get("code")
-                    if code is not None and code not in {0, 200, 201, "0", "200", "201"}:
+                    if code is not None and (
+                        isinstance(code, bool) or code not in {0, 200, 201, "0", "200", "201"}
+                    ):
                         continue
                     if parsed.get("success") is False or parsed.get("ok") is False:
                         continue

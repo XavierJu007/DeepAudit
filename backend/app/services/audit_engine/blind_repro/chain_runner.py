@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import secrets
+import shlex
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -57,21 +58,152 @@ _CHAIN_HTTP_LINE_RE = re.compile(
 )
 
 
-
 _CHAIN_CURL_METHOD_RE = re.compile(r"(?:-X|--request)\s+([A-Za-z]+)")
-
 
 
 _CHAIN_CURL_URL_RE = re.compile(r"""https?://[^\s'"]+|/[A-Za-z0-9_./?=&%+-]+""")
 
 
-
 _CHAIN_CURL_HEADER_RE = re.compile(r"""(?:-H|--header)\s+(['"])([^'"]+)\1""")
-
 
 
 _CHAIN_CURL_DATA_RE = re.compile(r"""(?:-d|--data|--data-raw|--data-binary)\s+(['"])(.*?)\1""")
 
+_CURL_METHOD_FLAGS = frozenset({"-X", "--request"})
+_CURL_HEADER_FLAGS = frozenset({"-H", "--header"})
+_CURL_DATA_FLAGS = frozenset({"-d", "--data", "--data-raw", "--data-binary"})
+_CURL_URL_FLAGS = frozenset({"--url"})
+_CURL_SKIP_VALUE_FLAGS = frozenset(
+    {
+        "-u",
+        "--user",
+        "-b",
+        "--cookie",
+        "-c",
+        "--cookie-jar",
+        "-A",
+        "--user-agent",
+        "-e",
+        "--referer",
+        "-o",
+        "--output",
+        "-F",
+        "--form",
+        "-x",
+        "--proxy",
+        "-w",
+        "--write-out",
+        "-m",
+        "--max-time",
+        "--connect-timeout",
+        "--resolve",
+        "--cert",
+        "--key",
+        "--cacert",
+        "-T",
+        "--upload-file",
+        "-D",
+        "--dump-header",
+        "-K",
+        "--config",
+        "-E",
+    }
+)
+
+
+def _parse_curl_command(text: str) -> dict[str, Any] | None:
+    """Parse a curl command line with shell tokenization and option-argument awareness."""
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        return None
+    if len(tokens) < 2:
+        return None
+
+    explicit_method: str | None = None
+    target: str | None = None
+    hdrs: dict[str, str] = {}
+    raw_data: str | None = None
+    end_of_opts = False
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            continue
+        if not end_of_opts and tok.startswith("-"):
+            flag = tok
+            inline_val: str | None = None
+            if tok.startswith("--") and "=" in tok:
+                flag, inline_val = tok.split("=", 1)
+            elif len(tok) > 2 and tok[:2] in {"-X", "-H", "-d"}:
+                flag, inline_val = tok[:2], tok[2:]
+
+            if flag in _CURL_METHOD_FLAGS:
+                val = inline_val
+                if val is None and i < len(tokens):
+                    val = tokens[i]
+                    i += 1
+                if val:
+                    explicit_method = val.upper()
+                continue
+            if flag in _CURL_HEADER_FLAGS:
+                val = inline_val
+                if val is None and i < len(tokens):
+                    val = tokens[i]
+                    i += 1
+                if val and ":" in val:
+                    hk, hv = val.split(":", 1)
+                    hdrs[hk.strip()] = hv.strip()
+                continue
+            if flag in _CURL_DATA_FLAGS:
+                val = inline_val
+                if val is None and i < len(tokens):
+                    val = tokens[i]
+                    i += 1
+                if val is not None and raw_data is None:
+                    raw_data = val
+                continue
+            if flag in _CURL_URL_FLAGS:
+                val = inline_val
+                if val is None and i < len(tokens):
+                    val = tokens[i]
+                    i += 1
+                if val and target is None:
+                    target = val
+                continue
+            if flag in _CURL_SKIP_VALUE_FLAGS:
+                if inline_val is None and i < len(tokens):
+                    i += 1
+                continue
+            continue
+
+        if target is None and tok.startswith(("http://", "https://", "/")):
+            target = tok
+
+    if not target:
+        return None
+    if target.startswith(("http://", "https://")):
+        parsed_url = urllib.parse.urlsplit(target)
+        target = parsed_url.path or "/"
+        if parsed_url.query:
+            target = f"{target}?{parsed_url.query}"
+    body: Any = None
+    if raw_data is not None:
+        try:
+            body = json.loads(raw_data)
+        except ValueError:
+            body = raw_data
+    method = explicit_method or ("POST" if body is not None else "GET")
+    return {
+        "method": method,
+        "path": target,
+        "headers": hdrs or None,
+        "params": None,
+        "body": body,
+        "cookies": None,
+    }
 
 
 def _parse_deterministic_step_request(
@@ -121,42 +253,10 @@ def _parse_deterministic_step_request(
         if not text:
             continue
         if text.lower().startswith("curl "):
-            method_match = _CHAIN_CURL_METHOD_RE.search(text)
-            url_match = _CHAIN_CURL_URL_RE.search(text)
-            if not url_match:
+            parsed_curl = _parse_curl_command(text)
+            if parsed_curl is None:
                 continue
-            target = url_match.group(0)
-            if target.startswith(("http://", "https://")):
-                parsed_url = urllib.parse.urlsplit(target)
-                target = parsed_url.path or "/"
-                if parsed_url.query:
-                    target = f"{target}?{parsed_url.query}"
-            hdrs: dict[str, str] = {}
-            for _, h_val in _CHAIN_CURL_HEADER_RE.findall(text):
-                if ":" in h_val:
-                    hk, hv = h_val.split(":", 1)
-                    hdrs[hk.strip()] = hv.strip()
-            body: Any = None
-            data_match = _CHAIN_CURL_DATA_RE.search(text)
-            if data_match:
-                raw_data = data_match.group(2)
-                try:
-                    body = json.loads(raw_data)
-                except ValueError:
-                    body = raw_data
-            method = (
-                method_match.group(1).upper()
-                if method_match
-                else ("POST" if body is not None else "GET")
-            )
-            return {
-                "method": method,
-                "path": target,
-                "headers": hdrs or None,
-                "params": None,
-                "body": body,
-                "cookies": None,
-            }
+            return parsed_curl
         line_match = _CHAIN_HTTP_LINE_RE.match(text.splitlines()[0])
         if line_match:
             return {
@@ -170,7 +270,6 @@ def _parse_deterministic_step_request(
     return None
 
 
-
 def _scrub_chain_evidence(obj: Any, extra_secrets: Sequence[str]) -> Any:
     if isinstance(obj, dict):
         return _redact_mapping(obj, extra_secrets)
@@ -179,7 +278,6 @@ def _scrub_chain_evidence(obj: Any, extra_secrets: Sequence[str]) -> Any:
     if isinstance(obj, str):
         return _redact_text_secrets(obj, extra_secrets)
     return obj
-
 
 
 async def run_composite_chain_live_verification(
@@ -296,7 +394,11 @@ async def run_composite_chain_live_verification(
             vals = chain_state["values"]
             sub_spec = _substitute_chain_state(dict(forge_spec), vals)
             variant = str(sub_spec.get("variant") or "alg_none").strip().lower()
-            claims = dict(sub_spec.get("claims") or {}) if isinstance(sub_spec.get("claims"), Mapping) else {}
+            claims = (
+                dict(sub_spec.get("claims") or {})
+                if isinstance(sub_spec.get("claims"), Mapping)
+                else {}
+            )
             sample_tok = str(sub_spec.get("sample_token") or "").strip()
             if not claims and sample_tok:
                 try:
@@ -407,7 +509,9 @@ async def run_composite_chain_live_verification(
         )
         step_role = explicit_role or _infer_suggested_role(finding, available_roles)
         vuln_type = str(_extract_attr(finding, "vulnerability_type", default="other"))
-        is_unauth_step = explicit_role == "unauth" or (explicit_role is None and step_role == "unauth")
+        is_unauth_step = explicit_role == "unauth" or (
+            explicit_role is None and step_role == "unauth"
+        )
         is_role_switch = bool(
             explicit_role
             and explicit_role != "unauth"
@@ -490,16 +594,14 @@ async def run_composite_chain_live_verification(
                     break
                 continue
 
-            sub_path, m_headers, sub_params, sub_body, m_cookies = (
-                _merge_chain_state_into_request(
-                    chain_state,
-                    path=parsed_req["path"],
-                    headers=parsed_req["headers"],
-                    params=parsed_req["params"],
-                    body=parsed_req["body"],
-                    cookies=parsed_req["cookies"],
-                    include_auth=allow_chain_auth,
-                )
+            sub_path, m_headers, sub_params, sub_body, m_cookies = _merge_chain_state_into_request(
+                chain_state,
+                path=parsed_req["path"],
+                headers=parsed_req["headers"],
+                params=parsed_req["params"],
+                body=parsed_req["body"],
+                cookies=parsed_req["cookies"],
+                include_auth=allow_chain_auth,
             )
             if is_unauth_step:
                 dispatch_headers, dispatch_cookies = m_headers, m_cookies
@@ -573,7 +675,9 @@ async def run_composite_chain_live_verification(
                     candidate_summary = f"HTTP {status_code} returned dynamic state keys: {', '.join(extracted_keys)}"
                 else:
                     candidate_summary = ""
-                verdict, downgrade_reason = _br_attr("validate_live_repro_verdict", validate_live_repro_verdict)(
+                verdict, downgrade_reason = _br_attr(
+                    "validate_live_repro_verdict", validate_live_repro_verdict
+                )(
                     "live_reproduced",
                     transcript,
                     candidate_summary,
@@ -636,7 +740,6 @@ async def run_composite_chain_live_verification(
     }
     result["live_chain_evidence"] = _scrub_chain_evidence(raw_evidence, extra_secrets)
     return result
-
 
 
 async def run_single_finding_blind_reproduction(
@@ -712,7 +815,9 @@ async def run_single_finding_blind_reproduction(
                         redact_secrets(str(exc)),
                     )
                     active_sessions = None
-            ext_result: BlindReproResult = await _br_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
+            ext_result: BlindReproResult = await _br_attr(
+                "run_blind_reproduction_for_finding", run_blind_reproduction_for_finding
+            )(
                 finding,
                 transport=transport,
                 llm_service=llm_service,
@@ -734,7 +839,9 @@ async def run_single_finding_blind_reproduction(
             resulting_verification_tier=prev_tier,
         )
 
-    blueprint = await asyncio.to_thread(_br_attr("detect_stack_blueprint", detect_stack_blueprint), Path(project_root))
+    blueprint = await asyncio.to_thread(
+        _br_attr("detect_stack_blueprint", detect_stack_blueprint), Path(project_root)
+    )
     if blueprint is None:
         return BlindReproResult(
             verdict="env_error",
@@ -779,7 +886,9 @@ async def run_single_finding_blind_reproduction(
                     redact_secrets(str(exc)),
                 )
                 active_sessions = None
-        managed_result: BlindReproResult = await _br_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
+        managed_result: BlindReproResult = await _br_attr(
+            "run_blind_reproduction_for_finding", run_blind_reproduction_for_finding
+        )(
             finding,
             transport=transport_managed,
             llm_service=llm_service,

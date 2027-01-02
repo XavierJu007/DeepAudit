@@ -161,11 +161,12 @@ def _split_sql_values_tuples(text: str, start_idx: int) -> list[list[str | None]
                 continue
             if ch == "'":
                 in_quote = True
-                was_quoted = True
+                was_quoted = (not was_quoted) and depth == 0 and not "".join(buf).strip()
                 i += 1
                 continue
             if ch == "(":
                 depth += 1
+                was_quoted = False
                 buf.append(ch)
                 i += 1
                 continue
@@ -180,6 +181,7 @@ def _split_sql_values_tuples(text: str, start_idx: int) -> list[list[str | None]
                     i += 1
                     break
                 depth -= 1
+                was_quoted = False
                 buf.append(ch)
                 i += 1
                 continue
@@ -194,6 +196,8 @@ def _split_sql_values_tuples(text: str, start_idx: int) -> list[list[str | None]
                 was_quoted = False
                 i += 1
                 continue
+            if not ch.isspace():
+                was_quoted = False
             buf.append(ch)
             i += 1
         if vals:

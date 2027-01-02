@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from ..live_authz.redaction_and_jar import _COOKIE_ATTR_NAMES
 from ..sandbox import ManagedLiveStack
 from . import _br_attr
 from .config_and_redaction import (
@@ -39,16 +40,13 @@ from .config_and_redaction import (
 _CHAIN_TEMPLATE_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
 
 
-
 _CHAIN_ID_KEY_RE = re.compile(
     r"(?:^|_)(?:id|ids|uuid|order_?id|user_?id|item_?id|file_?id|job_?id|record_?id|doc_?id)$",
     re.IGNORECASE,
 )
 
 
-
 _CHAIN_CSRF_KEY_RE = re.compile(r"(?:csrf|xsrf)", re.IGNORECASE)
-
 
 
 _CHAIN_TOKEN_KEY_RE = re.compile(
@@ -57,11 +55,23 @@ _CHAIN_TOKEN_KEY_RE = re.compile(
 )
 
 
-
 _CHAIN_PATH_KEY_RE = re.compile(
     r"(?:^|_)(?:path|file|filename|url|upload_?path|download_?url)$", re.IGNORECASE
 )
 
+_EXPIRED_MAX_AGE_RE = re.compile(r";\s*max-age\s*=\s*(?:-\d+|0+)(?:\s*;|$)", re.IGNORECASE)
+
+_CHAIN_AUTH_VALUE_KEYS = frozenset(
+    {
+        "csrf_token",
+        "auth_token",
+        "token",
+        "x_auth_token",
+        "x_access_token",
+        "x_session_token",
+        "sid",
+    }
+)
 
 
 def _lock_same_origin_url(base_url: str, path_or_url: str) -> tuple[str | None, str | None]:
@@ -70,7 +80,15 @@ def _lock_same_origin_url(base_url: str, path_or_url: str) -> tuple[str | None, 
     base_parsed = urllib.parse.urlsplit(base)
     if base_parsed.scheme not in {"http", "https"} or not base_parsed.hostname:
         return None, "Invalid target base_url"
-    expected_port = base_parsed.port or (443 if base_parsed.scheme == "https" else 80)
+    try:
+        base_port = base_parsed.port
+    except ValueError:
+        return None, "Invalid target base_url"
+    if base_port == 0:
+        return None, "Invalid target base_url"
+    expected_port = (
+        base_port if base_port is not None else (443 if base_parsed.scheme == "https" else 80)
+    )
 
     raw_path = str(path_or_url or "/").strip() or "/"
     if any(ch in raw_path for ch in ("\r", "\n", "\x00")) or raw_path.startswith(("//", "\\")):
@@ -78,12 +96,21 @@ def _lock_same_origin_url(base_url: str, path_or_url: str) -> tuple[str | None, 
 
     path_head = raw_path.split("?", 1)[0].split("#", 1)[0]
     first_segment = path_head.split("/", 1)[0]
-    if "://" in path_head or (not path_head.startswith("/") and _URI_SCHEME_RE.match(first_segment)):
+    if "://" in path_head or (
+        not path_head.startswith("/") and _URI_SCHEME_RE.match(first_segment)
+    ):
         parsed = urllib.parse.urlsplit(raw_path)
         try:
-            actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            parsed_port = parsed.port
         except ValueError:
             return None, "Malformed port in URL"
+        if parsed_port == 0:
+            return None, "Malformed port in URL"
+        actual_port = (
+            parsed_port
+            if parsed_port is not None
+            else (443 if parsed.scheme.lower() == "https" else 80)
+        )
         if (
             parsed.scheme.lower() != base_parsed.scheme.lower()
             or (parsed.hostname or "").lower() != base_parsed.hostname.lower()
@@ -101,9 +128,16 @@ def _lock_same_origin_url(base_url: str, path_or_url: str) -> tuple[str | None, 
 
     final_parsed = urllib.parse.urlsplit(candidate)
     try:
-        final_port = final_parsed.port or (443 if final_parsed.scheme == "https" else 80)
+        final_raw_port = final_parsed.port
     except ValueError:
         return None, "Malformed port after URL normalization"
+    if final_raw_port == 0:
+        return None, "Malformed port after URL normalization"
+    final_port = (
+        final_raw_port
+        if final_raw_port is not None
+        else (443 if final_parsed.scheme.lower() == "https" else 80)
+    )
     if (
         final_parsed.scheme.lower() != base_parsed.scheme.lower()
         or (final_parsed.hostname or "").lower() != base_parsed.hostname.lower()
@@ -116,7 +150,6 @@ def _lock_same_origin_url(base_url: str, path_or_url: str) -> tuple[str | None, 
     return candidate, None
 
 
-
 def _http_error_result(error: str, *, duration_ms: int = 0) -> dict[str, Any]:
     return {
         "status_code": 0,
@@ -126,7 +159,6 @@ def _http_error_result(error: str, *, duration_ms: int = 0) -> dict[str, Any]:
         "duration_ms": duration_ms,
         "error": error,
     }
-
 
 
 class BlindHttpTransport(Protocol):
@@ -143,7 +175,6 @@ class BlindHttpTransport(Protocol):
         cookies: dict[str, str] | None = None,
         timeout: float = 10.0,
     ) -> dict[str, Any]: ...
-
 
 
 class ManagedStackHttpTransport:
@@ -212,9 +243,7 @@ class ManagedStackHttpTransport:
             )
         _, err = _lock_same_origin_url(self.base_url, path)
         if err is not None:
-            return [_http_error_result(err)] * max(
-                1, min(int(concurrency), _MAX_BURST_CONCURRENCY)
-            )
+            return [_http_error_result(err)] * max(1, min(int(concurrency), _MAX_BURST_CONCURRENCY))
         stack_burst = getattr(self._stack, "probe_http_burst", None)
         if callable(stack_burst):
             burst_results: list[dict[str, Any]] = await stack_burst(
@@ -244,7 +273,6 @@ class ManagedStackHttpTransport:
                 )
             )
         )
-
 
 
 class ExternalStagingHttpTransport:
@@ -425,7 +453,6 @@ class ExternalStagingHttpTransport:
                 await client.aclose()
 
 
-
 async def _dispatch_chain_http(
     transport: Any,
     *,
@@ -508,7 +535,6 @@ async def _dispatch_chain_http(
     return _http_error_result("Transport does not implement probe_http or request")
 
 
-
 def _extract_json_dot_path(payload: Any, dot_path: str) -> Any:
     current = payload
     for part in str(dot_path or "").split("."):
@@ -516,7 +542,7 @@ def _extract_json_dot_path(payload: Any, dot_path: str) -> Any:
             return None
         if isinstance(current, Mapping) and part in current:
             current = current[part]
-        elif isinstance(current, list) and part.isdigit():
+        elif isinstance(current, list) and part.isascii() and part.isdigit():
             idx = int(part)
             if 0 <= idx < len(current):
                 current = current[idx]
@@ -525,7 +551,6 @@ def _extract_json_dot_path(payload: Any, dot_path: str) -> Any:
         else:
             return None
     return current
-
 
 
 def _extract_runtime_state(
@@ -568,12 +593,20 @@ def _extract_runtime_state(
             secrets_found.append(vs)
 
     for sc in raw_set_cookies:
-        first_pair = str(sc or "").split(";", 1)[0].strip()
+        raw_sc = str(sc or "")
+        if not raw_sc or _EXPIRED_MAX_AGE_RE.search(raw_sc):
+            continue
+        first_pair = raw_sc.split(";", 1)[0].strip()
         if "=" not in first_pair:
             continue
         ck, cv = first_pair.split("=", 1)
         ck, cv = ck.strip(), cv.strip()
-        if not ck or not cv:
+        if (
+            not ck
+            or not cv
+            or ck.lower() in _COOKIE_ATTR_NAMES
+            or cv.lower() in {"deleted", '"deleted"', "null", "none", '""'}
+        ):
             continue
         cookies[ck] = cv
         values[ck] = cv
@@ -651,7 +684,6 @@ def _extract_runtime_state(
     return cookies, headers, values, list(dict.fromkeys(secrets_found))
 
 
-
 def _substitute_chain_state(obj: Any, values: Mapping[str, str]) -> Any:
     if not values:
         return obj
@@ -665,7 +697,6 @@ def _substitute_chain_state(obj: Any, values: Mapping[str, str]) -> Any:
     if isinstance(obj, list):
         return [_substitute_chain_state(item, values) for item in obj]
     return obj
-
 
 
 def _merge_chain_state_into_request(
@@ -702,7 +733,6 @@ def _merge_chain_state_into_request(
     return sub_path, (merged_headers or None), sub_params, sub_body, (merged_cookies or None)
 
 
-
 def _update_chain_state(
     chain_state: dict[str, Any],
     resp: Mapping[str, Any],
@@ -710,19 +740,31 @@ def _update_chain_state(
     *,
     extract_spec: Mapping[str, str] | None = None,
     extract_regex: Mapping[str, str] | None = None,
+    update_auth: bool = True,
 ) -> list[str]:
     new_cookies, new_headers, new_values, new_secrets = _extract_runtime_state(
         resp, extract_spec=extract_spec, extract_regex=extract_regex
     )
-    chain_state["cookies"].update(new_cookies)
-    chain_state["headers"].update(new_headers)
-    chain_state["values"].update(new_values)
+    if update_auth:
+        chain_state["cookies"].update(new_cookies)
+        chain_state["headers"].update(new_headers)
+        chain_state["values"].update(new_values)
+        extracted_keys = sorted(set(new_cookies) | set(new_headers) | set(new_values))
+    else:
+        auth_value_keys = _CHAIN_AUTH_VALUE_KEYS | set(new_cookies) | set(chain_state["cookies"])
+        filtered_values = {
+            k: v
+            for k, v in new_values.items()
+            if k not in auth_value_keys
+            and not _CHAIN_CSRF_KEY_RE.search(k.removeprefix("data."))
+            and not _CHAIN_TOKEN_KEY_RE.search(k.removeprefix("data."))
+        }
+        chain_state["values"].update(filtered_values)
+        extracted_keys = sorted(filtered_values)
     for sec in new_secrets:
         if sec and sec not in extra_secrets:
             extra_secrets.append(sec)
-    extracted_keys = sorted(set(new_cookies) | set(new_headers) | set(new_values))
     return extracted_keys
-
 
 
 async def execute_blind_http_burst(
@@ -767,7 +809,13 @@ async def execute_blind_http_burst(
     if err is not None or locked_url is None:
         return {"error": err or "Off-origin URL blocked", "burst_count": 0}
 
-    norm_path = posixpath.normpath(urllib.parse.urlsplit(locked_url).path or "/")
+    decoded_path = urllib.parse.urlsplit(locked_url).path or "/"
+    for _ in range(3):
+        unquoted = urllib.parse.unquote(decoded_path)
+        if unquoted == decoded_path:
+            break
+        decoded_path = unquoted
+    norm_path = posixpath.normpath(decoded_path)
     if _BURST_FORBIDDEN_PATH_RE.search(norm_path):
         return {
             "error": f"blind_http_burst refuses session-destroying or reset path: {norm_path!r}",
@@ -792,7 +840,9 @@ async def execute_blind_http_burst(
 
         async def _one() -> dict[str, Any]:
             async with sem:
-                dispatched: dict[str, Any] = await _br_attr("_dispatch_chain_http", _dispatch_chain_http)(
+                dispatched: dict[str, Any] = await _br_attr(
+                    "_dispatch_chain_http", _dispatch_chain_http
+                )(
                     transport,
                     method=norm_method,
                     path=path,
@@ -872,7 +922,6 @@ async def execute_blind_http_burst(
     }
 
 
-
 class _ChainStateTransport:
     """In-memory proxy injecting prior-step runtime state and capturing producer state."""
 
@@ -935,17 +984,13 @@ class _ChainStateTransport:
             timeout=timeout,
         )
         if int(resp.get("status_code") or 0) > 0 and not resp.get("error"):
-            target_state = (
-                self._chain_state
-                if update_auth
-                else {"cookies": {}, "headers": {}, "values": self._chain_state["values"]}
-            )
             keys = _update_chain_state(
-                target_state,
+                self._chain_state,
                 resp,
                 self._extra_secrets,
                 extract_spec=self._extract_spec,
                 extract_regex=self._extract_regex,
+                update_auth=update_auth,
             )
             self.extracted_keys = sorted(set(self.extracted_keys) | set(keys))
         return resp
@@ -963,13 +1008,9 @@ class _ChainStateTransport:
         effective_role: str | None = None,
     ) -> dict[str, Any]:
         role_changed = (
-            effective_role is not None
-            and self._has_sessions
-            and effective_role != self._step_role
+            effective_role is not None and self._has_sessions and effective_role != self._step_role
         )
-        include_auth = (
-            self._allow_chain_auth and effective_role != "unauth" and not role_changed
-        )
+        include_auth = self._allow_chain_auth and effective_role != "unauth" and not role_changed
         update_auth = (not role_changed) and (
             self._step_role == "unauth" or effective_role != "unauth"
         )
@@ -1005,4 +1046,3 @@ class _ChainStateTransport:
             timeout=timeout,
             include_auth=self._allow_chain_auth,
         )
-
