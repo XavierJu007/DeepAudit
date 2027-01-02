@@ -53,13 +53,17 @@ def _res(path: str, uses: dict[str, str]) -> str:
     return (f"{m}::{rest}" if sep else m) if m else c
 
 
-def _is_test_item(node: Any) -> bool:
-    s = node.prev_sibling
-    while s is not None and str(s.type) in {"line_comment", "block_comment", "attribute_item"}:
-        if str(s.type) == "attribute_item" and _TEST_ATTR_RE.search(_txt(s).lstrip("#[")):
-            return True
-        s = s.prev_sibling
-    return False
+def _non_test_children(node: Any) -> list[Any]:
+    kept, test_attr = [], False
+    for ch in node.named_children:
+        ct = str(ch.type)
+        if ct == "attribute_item":
+            test_attr = test_attr or bool(_TEST_ATTR_RE.search(_txt(ch).lstrip("#[")))
+        elif ct not in {"line_comment", "block_comment"}:
+            if not (test_attr and ct in {"mod_item", "function_item", "use_declaration"}):
+                kept.append(ch)
+            test_attr = False
+    return kept
 
 
 def _has_async(n: Any) -> bool:
@@ -129,15 +133,12 @@ def _tag_vars(ptype: str, val: Any, names: list[str], sc: _Scope) -> None:
         return
     bits = _T_CHEAP if _CHEAP_RE.search(ptype) else 0
     if ptype:
-        toks, uses = _IDENT_RE.findall(ptype), sc[2]
+        toks, uses, bc = _IDENT_RE.findall(ptype), sc[2], "reqwest::blocking::Client"
         al = any(p in ptype for p in _ASYNC_P) or any(
             uses.get(t, "").startswith(_ASYNC_P) for t in toks
         )
-        if ("Mutex" in ptype or "RwLock" in ptype) and al:
-            bits |= _T_ALOCK
-        bc = "reqwest::blocking::Client"
-        if bc in ptype or any(uses.get(t) == bc for t in toks):
-            bits |= _T_BCLIENT
+        bits |= _T_ALOCK if ("Mutex" in ptype or "RwLock" in ptype) and al else 0
+        bits |= _T_BCLIENT if bc in ptype or any(uses.get(t) == bc for t in toks) else 0
     if val is not None and str(val.type) == "call_expression":
         vk, vn, _ = _call_target(val)
         vr = _res(vn, sc[2]) if vk == "path" else ""
@@ -184,7 +185,8 @@ def _await_temp_lock(node: Any, sc: _Scope) -> str | None:
     op = node.named_children[0] if node.named_children else None
     if op is None or str(op.type) != "call_expression":
         return None
-    if _call_target(op)[:2] in {("method", m) for m in _LOCK_M}:
+    k, nm, _ = _call_target(op)
+    if k == "method" and nm in _LOCK_M:
         return None
     an = op.child_by_field_name("arguments")
     st: list[tuple[Any, int]] = [(a, 0) for a in (an.named_children if an else ())]
@@ -192,7 +194,7 @@ def _await_temp_lock(node: Any, sc: _Scope) -> str | None:
         if not st:
             break
         cur, d = st.pop()
-        if d <= 4 and (desc := _sync_lock(cur, sc)) is not None:
+        if (desc := _sync_lock(cur, sc)) is not None:
             return desc
         if d < 4:
             st.extend((ch, d + 1) for ch in cur.named_children)
@@ -270,16 +272,20 @@ def _rust_finding(
     )
 
 
-def _check_call(node: Any, fr: _Frame, p: str, crates: set[str], out: list[dict[str, Any]]) -> None:
+def _check_call(node: Any, fr: _Frame, p: str, crates: set[str], out: list[dict[str, Any]]) -> int:
     _, fn, fl, dep, sc, _ = fr
     k, nm, rv = _call_target(node)
     if not nm:
-        return
+        return fl
     an = node.child_by_field_name("arguments")
     args = list(an.named_children) if an is not None else []
     ln, end = _ac._node_line(node), _ac._node_end_line(node)
+    cfl = fl
     if k == "path":
         r = _res(nm, sc[2])
+        cfl = (cfl & ~_F_ASYNC) if r.endswith(_OFFLOAD) else cfl
+        if r.endswith(("LazyLock::new", "Lazy::new")):
+            cfl |= _F_ONCE
         if r in _DROPS and len(args) == 1 and str(args[0].type) == "identifier":
             sc[0].pop(_txt(args[0]), None)
         is_fs = r.startswith("std::fs::") and r[9:].split("::", 1)[0] not in _FS_SKIP
@@ -298,6 +304,8 @@ def _check_call(node: Any, fr: _Frame, p: str, crates: set[str], out: list[dict[
         if dep >= 1 and (is_db or (r.startswith("diesel::") and r[8:] in _DIESEL_FN)):
             out.append(_f._n_plus_one_finding(p, ln, end, fn, nm, dep))
     elif k == "method" and rv is not None:
+        if nm in {"get_or_init", "get_or_try_init"}:
+            cfl |= _F_ONCE
         rt = _txt(rv)
         if (fl & _F_ASYNC) and nm in _REQ_M and (sc[1].get(rt, 0) & _T_BCLIENT):
             out.append(_f._blocking_async_finding(p, ln, end, fn, f"{rt}.{nm}"))
@@ -308,17 +316,16 @@ def _check_call(node: Any, fr: _Frame, p: str, crates: set[str], out: list[dict[
                 out.append(_rust_finding(False, p, ln, end, fn, desc, dep))
         if dep >= 1 and len(args) == 1 and (nm in _DIESEL_TM or nm in _SQLX_EX):
             at = _txt(args[0])
-            has_root, has_dsl, rid = (
-                _inspect_chain(rv, sc[2]) if "Ordering::" not in at else (True, False, "")
-            )
-            if has_root:
-                return
-            c_ok = bool(_DB_CONN_RE.search(at.lstrip("&mut ").strip()))
-            is_d = nm in _DIESEL_TM and (has_dsl or ("diesel" in crates and c_ok))
-            is_s = nm in _SQLX_EX and bool(_DB_CONN_RE.search(rid))
-            if is_d or (is_s and (nm != "execute" or "sqlx" in crates or has_dsl)):
-                desc = f"{rid}.{nm}" if rid else f".{nm}"
-                out.append(_f._n_plus_one_finding(p, ln, end, fn, desc, dep))
+            if "Ordering::" not in at:
+                has_root, has_dsl, rid = _inspect_chain(rv, sc[2])
+                if not has_root:
+                    c_ok = bool(_DB_CONN_RE.search(at.lstrip("&mut ").strip()))
+                    is_d = nm in _DIESEL_TM and (has_dsl or ("diesel" in crates and c_ok))
+                    is_s = nm in _SQLX_EX and bool(_DB_CONN_RE.search(rid))
+                    if is_d or (is_s and (nm != "execute" or "sqlx" in crates or has_dsl)):
+                        desc = f"{rid}.{nm}" if rid else f".{nm}"
+                        out.append(_f._n_plus_one_finding(p, ln, end, fn, desc, dep))
+    return cfl
 
 
 def _analyze_rust(rel_path: str, source: str) -> list[dict[str, Any]]:
@@ -331,13 +338,12 @@ def _analyze_rust(rel_path: str, source: str) -> list[dict[str, Any]]:
     crates: set[str] = set()
     scan: list[Any] = [root]
     while scan:
-        for ch in scan.pop().named_children:
+        for ch in _non_test_children(scan.pop()):
             ct = str(ch.type)
             if ct == "use_declaration" and (arg := ch.child_by_field_name("argument")):
                 _parse_use(arg, uses, crates)
-            elif ct == "mod_item" and not _is_test_item(ch):
-                if (b := ch.child_by_field_name("body")) is not None:
-                    scan.append(b)
+            elif ct == "mod_item" and (b := ch.child_by_field_name("body")) is not None:
+                scan.append(b)
     out: list[dict[str, Any]] = []
     stack: list[_Frame | tuple[_Scope, list[str], int, str]] = [
         (root, None, 0, 0, ({}, {}, uses), set())
@@ -350,7 +356,11 @@ def _analyze_rust(rel_path: str, source: str) -> list[dict[str, Any]]:
             continue
         node, fn, fl, dep, sc, seen = item
         nt, cf = str(node.type), node.child_by_field_name
-        if nt in {"mod_item", "function_item"} and _is_test_item(node):
+        if nt in {"source_file", "declaration_list", "async_block", "block"}:
+            nsc = _fork(sc) if nt in {"async_block", "block"} else sc
+            nfl = fl | (_F_ASYNC if nt == "async_block" else 0)
+            kids = node.named_children if nt == "async_block" else _non_test_children(node)
+            stack.extend((c, fn, nfl, dep, nsc, seen) for c in reversed(kids))
             continue
         if nt == "use_declaration" and fn is not None and (arg := cf("argument")):
             _parse_use(arg, sc[2], crates)
@@ -365,28 +375,11 @@ def _analyze_rust(rel_path: str, source: str) -> list[dict[str, Any]]:
                 nfl = _F_ASYNC if _has_async(node) else 0
                 stack.append((body, _txt(cf("name")) or fn, nfl, 0, fsc, set()))
             continue
-        if nt in {"static_item", "const_item"}:
-            if (val := cf("value")) is not None:
-                stack.append((val, fn, _F_ONCE, 0, _fork(sc, True), seen))
-            continue
-        if nt in {"async_block", "block"}:
-            nsc, nfl = _fork(sc), fl | (_F_ASYNC if nt == "async_block" else 0)
-            stack.extend((c, fn, nfl, dep, nsc, seen) for c in reversed(node.named_children))
-            continue
-        if nt == "closure_expression":
-            nfl = fl | (_F_ASYNC if _has_async(node) else 0)
-            par = node.parent
-            gp = par.parent if (par and str(par.type) == "arguments") else None
-            if gp and str(gp.type) == "call_expression":
-                pk, pn, _ = _call_target(gp)
-                pr = _res(pn, sc[2]) if pk == "path" else pn
-                nfl = (nfl & ~_F_ASYNC) if pr.endswith(_OFFLOAD) else nfl
-                if (pk == "method" and pn in {"get_or_init", "get_or_try_init"}) or (
-                    pk == "path" and pr.endswith(("LazyLock::new", "Lazy::new"))
-                ):
-                    nfl |= _F_ONCE
-            if (body := cf("body")) is not None:
-                stack.append((body, fn, nfl, 0 if (nfl & _F_ONCE) else dep, _fork(sc, True), seen))
+        if nt in {"static_item", "const_item", "closure_expression"}:
+            is_cl = nt == "closure_expression"
+            if (sub := cf("body" if is_cl else "value")) is not None:
+                nfl = (fl | (_F_ASYNC if _has_async(node) else 0)) if is_cl else _F_ONCE
+                stack.append((sub, fn, nfl, dep if is_cl else 0, _fork(sc, True), seen))
             continue
         if nt == "let_declaration":
             val, bound = cf("value"), _bound_idents(cf("pattern"))
@@ -444,6 +437,14 @@ def _analyze_rust(rel_path: str, source: str) -> list[dict[str, Any]]:
                 ln, end = _ac._node_line(node), _ac._node_end_line(node)
                 out.append(_f._n_plus_one_finding(rel_path, ln, end, fn, f"{mp}!", dep))
         elif nt == "call_expression":
-            _check_call(node, item, rel_path, crates, out)
+            cfl = _check_call(node, item, rel_path, crates, out)
+            if cfl != fl and (an := cf("arguments")) is not None:
+                cdep = 0 if (cfl & _F_ONCE) else dep
+                for a in reversed(an.named_children):
+                    is_cl = str(a.type) == "closure_expression"
+                    stack.append((a, fn, cfl if is_cl else fl, cdep if is_cl else dep, sc, seen))
+                if (fn_n := cf("function")) is not None:
+                    stack.append((fn_n, fn, fl, dep, sc, seen))
+                continue
         stack.extend((c, fn, fl, dep, sc, seen) for c in reversed(node.named_children))
     return out

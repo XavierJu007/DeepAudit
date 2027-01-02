@@ -431,6 +431,12 @@ impl<'a, 'b: 'a> Holder<'a, 'b> {
             + "a().await; " * 3000
             + "}",
         ),
+        (
+            "nested_call_closures_64k",
+            "fn f() { " + "foo(|| " * 3000 + "1" + ")" * 3000 + "; }" + " " * 42000,
+        ),
+        ("nested_bare_closures_64k", "fn f() { " + "|| " * 6000 + "1; }" + " " * 48000),
+        ("nested_fns_64k", "fn f() { " * 3000 + "1;" + " }" * 3000 + " " * 33000),
     ],
 )
 def test_adversarial_64kb_inputs_linear_time(label: str, payload: str) -> None:
