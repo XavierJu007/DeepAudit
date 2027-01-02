@@ -79,20 +79,16 @@ class DualCriticMixin(_CriticHostMixin):
                         )
                         break
                 if not str(enriched.get("call_chain_id") or "").strip():
-                    offline_hits = (
-                        (getattr(self, "recon_model", None) or {}).get("offline_hits") or ()
-                    )
+                    offline_hits = (getattr(self, "recon_model", None) or {}).get(
+                        "offline_hits"
+                    ) or ()
                     for hit in offline_hits:
                         if not isinstance(hit, Mapping):
                             continue
                         hit_file = self._norm_rel_path(hit.get("file_path"))
                         hit_cwe = str(hit.get("cwe_id") or "").strip().upper()
-                        if hit_file == finding_file and (
-                            not finding_cwe or hit_cwe == finding_cwe
-                        ):
-                            enriched["sast_signal_ids"] = [
-                                f"offline:{finding_file}:{finding_cwe}"
-                            ]
+                        if hit_file == finding_file and (not finding_cwe or hit_cwe == finding_cwe):
+                            enriched["sast_signal_ids"] = [f"offline:{finding_file}:{finding_cwe}"]
                             break
         return adaptive_dual(
             enriched,
@@ -114,9 +110,7 @@ class DualCriticMixin(_CriticHostMixin):
         if self.budget_limited or self.cancel.is_set():
             return None
 
-        skeptic_addendum = _resolve_critic_attr(
-            "CRITIC_SKEPTIC_ADDENDUM", CRITIC_SKEPTIC_ADDENDUM
-        )
+        skeptic_addendum = _resolve_critic_attr("CRITIC_SKEPTIC_ADDENDUM", CRITIC_SKEPTIC_ADDENDUM)
         model_role = _resolve_critic_attr("ModelRole", ModelRole)
         gateway_cls = _resolve_critic_attr("AuditGateway", AuditGateway)
         board_cls = _resolve_critic_attr("AuditBlackboard", AuditBlackboard)
@@ -126,9 +120,7 @@ class DualCriticMixin(_CriticHostMixin):
         assign_tools_fn = _resolve_critic_attr("assignment_tools", assignment_tools)
         runner_cls = _resolve_critic_attr("AgentRunner", AgentRunner)
         agent_cfg_cls = _resolve_critic_attr("AgentConfig", AgentConfig)
-        compact_ckpt = _resolve_critic_attr(
-            "_compact_agent_checkpoint", _compact_agent_checkpoint
-        )
+        compact_ckpt = _resolve_critic_attr("_compact_agent_checkpoint", _compact_agent_checkpoint)
         failed_attempts = _resolve_critic_attr("_FAILED_ATTEMPTS", _FAILED_ATTEMPTS)
         sev_rank = _resolve_critic_attr("_SEVERITY_RANK", _SEVERITY_RANK)
         sev_step_down = _resolve_critic_attr("_SEVERITY_STEP_DOWN", _SEVERITY_STEP_DOWN)
@@ -144,9 +136,7 @@ class DualCriticMixin(_CriticHostMixin):
         fid = finding["finding_id"]
         orig_sev = str(finding.get("severity") or "high").strip().lower()
         primary_prompt = self._localize_prompt(base_prompt)
-        secondary_prompt = self._localize_prompt(
-            f"{base_prompt.rstrip()}\n\n{skeptic_addendum}"
-        )
+        secondary_prompt = self._localize_prompt(f"{base_prompt.rstrip()}\n\n{skeptic_addendum}")
         primary_gateway = self._gateway_for_adaptive_role(
             model_role.CRITIC,
             severity=orig_sev,

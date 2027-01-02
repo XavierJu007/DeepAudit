@@ -396,9 +396,7 @@ class CriticReviewRunnerMixin(_CriticHostMixin):
         if verify and not self.config.enable_verifier:
             return
         sev_rank = _resolve_critic_attr("_SEVERITY_RANK", _SEVERITY_RANK)
-        is_verif_done = _resolve_critic_attr(
-            "_is_verification_complete", _is_verification_complete
-        )
+        is_verif_done = _resolve_critic_attr("_is_verification_complete", _is_verification_complete)
         should_fast_path = _resolve_critic_attr(
             "_should_fast_path_verifier", _should_fast_path_verifier
         )

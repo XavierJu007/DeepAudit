@@ -71,7 +71,10 @@ class CriticArbitrationMixin(_CriticHostMixin):
         artifact = finding.get("verification_artifact")
         if isinstance(artifact, Mapping):
             proof = artifact.get("sanitizer_proof")
-            if isinstance(proof, Mapping) and str(proof.get("verdict") or "").lower() == "bypassable":
+            if (
+                isinstance(proof, Mapping)
+                and str(proof.get("verdict") or "").lower() == "bypassable"
+            ):
                 return (
                     True,
                     "Claimed sanitizer was proven concretely bypassable by deterministic sanitizer_bypass_prover",

@@ -171,6 +171,7 @@ class _CriticHostMixin(_StageHostMixin):
     """Typing-only host contract satisfied by ``CriticStageMixin`` and ``AuditOrchestrator``."""
 
     if TYPE_CHECKING:
+
         def _should_use_dual_critic(self, finding: dict[str, Any]) -> bool: ...
 
         async def _run_dual_critic(
@@ -210,9 +211,7 @@ class _CriticHostMixin(_StageHostMixin):
 
         async def _apply_low_info_static_fast_path(self, finding_id: str) -> Any: ...
 
-        async def _apply_sanitizer_proof(
-            self, finding: dict[str, Any]
-        ) -> dict[str, Any]: ...
+        async def _apply_sanitizer_proof(self, finding: dict[str, Any]) -> dict[str, Any]: ...
 
         def _server_only_facts_for_prompt(
             self,

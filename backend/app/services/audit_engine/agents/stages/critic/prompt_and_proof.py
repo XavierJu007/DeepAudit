@@ -26,9 +26,7 @@ class CriticPromptAndProofMixin(_CriticHostMixin):
         should_fast_path = _resolve_critic_attr(
             "_should_fast_path_verifier", _should_fast_path_verifier
         )
-        eff_domain_fn = _resolve_critic_attr(
-            "effective_finding_domain", effective_finding_domain
-        )
+        eff_domain_fn = _resolve_critic_attr("effective_finding_domain", effective_finding_domain)
         is_zh = _resolve_critic_attr("is_chinese_output", is_chinese_output)
         async with self.board._lock:
             cand = self.board._state.findings.get(finding_id)
@@ -189,7 +187,9 @@ class CriticPromptAndProofMixin(_CriticHostMixin):
                 )
                 base_reasoning = (stored.critic_reasoning or "").strip()
                 if "[Sanitizer Proof: bypassable]" not in base_reasoning:
-                    stored.critic_reasoning = f"{base_reasoning}\n{note}" if base_reasoning else note
+                    stored.critic_reasoning = (
+                        f"{base_reasoning}\n{note}" if base_reasoning else note
+                    )
             elif verdict == "sound":
                 detail = redact_fn(
                     str(
@@ -220,9 +220,7 @@ class CriticPromptAndProofMixin(_CriticHostMixin):
             artifact["symbolic_proof"] = safe_symbolic
             sym_status = str(safe_symbolic.get("status") or "").strip().lower()
             unsat_core = [
-                str(item)
-                for item in (safe_symbolic.get("unsat_core") or ())
-                if str(item).strip()
+                str(item) for item in (safe_symbolic.get("unsat_core") or ()) if str(item).strip()
             ]
             if sym_status == "unsat_guarded" and unsat_core:
                 core_preview = redact_fn("; ".join(unsat_core[:4]))[:320]
