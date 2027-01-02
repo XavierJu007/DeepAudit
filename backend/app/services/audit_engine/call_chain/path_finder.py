@@ -808,9 +808,10 @@ class _PathFinderMixin:
                 sym_key = f"{hop.get('file_path')}::{hop.get('symbol')}"
             remaining = max_total_chars - used_chars
             if remaining <= 200:
-                truncated = True
-                break
-            if len(body) > remaining:
+                if body:
+                    body = ""
+                    truncated = True
+            elif len(body) > remaining:
                 body = body[: max(0, remaining - 20)].rstrip() + "\n... [truncated]"
                 truncated = True
             used_chars += len(body)
@@ -838,6 +839,7 @@ class _PathFinderMixin:
         sink_has_taint = False
         upstream_propagates = False
         auth_guard_count = sum(1 for g in chain.guards_along_chain if g.get("kind") == "auth_check")
+        total_hops = len(hop_packets)
         for idx, entry in enumerate(hop_packets):
             summary = entry.get("summary")
             if not isinstance(summary, dict):
@@ -853,14 +855,14 @@ class _PathFinderMixin:
                 )
             if summary.get("auth_checks"):
                 auth_guard_count += len(summary["auth_checks"])
-            is_sink = idx == len(hop_packets) - 1
+            is_sink = idx == total_hops - 1
             if is_sink and (summary.get("tainted_params_to_sink") or summary.get("sinks_reached")):
                 sink_has_taint = True
             if not is_sink and (
                 summary.get("tainted_params_to_sink") or summary.get("tainted_params_to_return")
             ):
                 upstream_propagates = True
-        if len(hop_packets) == 1:
+        if total_hops == 1:
             taint_connected = sink_has_taint and not sanitized_hops
         else:
             taint_connected = sink_has_taint and upstream_propagates and not sanitized_hops

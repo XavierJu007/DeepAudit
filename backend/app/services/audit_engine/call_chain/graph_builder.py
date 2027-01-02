@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -312,25 +313,7 @@ class CallSupergraph(_BridgeResolverMixin, _PathFinderMixin):
                 if node.kind in {"class", "interface", "struct"}:
                     graph.classes_by_name[node.name].append(node.symbol_id)
 
-            # Associate methods with owning classes/interfaces/structs (including Go receivers).
-            for _rel, sids in graph.by_file.items():
-                local_classes: dict[str, str] = {}
-                for sid in sids:
-                    sym = graph.symbols[sid]
-                    if sym.kind in {"class", "interface", "struct"}:
-                        local_classes[sym.name] = sid
-                for sid in sids:
-                    sym = graph.symbols[sid]
-                    if sym.kind not in {"method", "function"}:
-                        continue
-                    owner_name = sym.parent_name
-                    if not owner_name and sym.language == "go":
-                        if m := _GO_RECV_RE.search(sym.signature):
-                            owner_name = m.group(1)
-                    if owner_name and owner_name in local_classes:
-                        graph.methods_by_class[local_classes[owner_name]][sym.name].append(sid)
-
-            # Load imports.
+            # Load imports before method association so cross-file impl/receiver resolution can use them.
             for row in db.execute(
                 """
                 SELECT file_path, imported_module, imported_name, alias, resolved_file_path
@@ -352,6 +335,55 @@ class CallSupergraph(_BridgeResolverMixin, _PathFinderMixin):
                             resolved,
                         )
                     )
+
+            # Associate methods with owning classes/interfaces/structs (including cross-file Go/Rust).
+            for _rel, sids in graph.by_file.items():
+                local_classes: dict[str, str] = {}
+                for sid in sids:
+                    sym = graph.symbols[sid]
+                    if sym.kind in {"class", "interface", "struct"}:
+                        local_classes[sym.name] = sid
+                imported_files = {
+                    res for _, _, _, res in graph.imports_by_file.get(_rel, ()) if res
+                }
+                rel_dir = posixpath.dirname(_rel)
+                for sid in sids:
+                    sym = graph.symbols[sid]
+                    if sym.kind not in {"method", "function"}:
+                        continue
+                    owner_name = sym.parent_name
+                    if not owner_name and sym.language == "go":
+                        if m := _GO_RECV_RE.search(sym.signature):
+                            owner_name = m.group(1)
+                    if not owner_name:
+                        continue
+                    if owner_name in local_classes:
+                        graph.methods_by_class[local_classes[owner_name]][sym.name].append(sid)
+                        continue
+                    lang_cands = [
+                        cid
+                        for cid in graph.classes_by_name.get(owner_name, ())
+                        if graph.symbols[cid].language == sym.language
+                    ] or [
+                        cid
+                        for cid in graph.classes_by_name.get(owner_name, ())
+                        if graph.symbols[cid].family == sym.family
+                    ]
+                    if not lang_cands:
+                        continue
+                    same_dir = [
+                        cid
+                        for cid in lang_cands
+                        if posixpath.dirname(graph.symbols[cid].file_path) == rel_dir
+                    ]
+                    imported = [
+                        cid
+                        for cid in lang_cands
+                        if graph.symbols[cid].file_path in imported_files
+                    ]
+                    chosen = same_dir or imported or (lang_cands if sym.language != "go" else [])
+                    for cid in chosen[:4]:
+                        graph.methods_by_class[cid][sym.name].append(sid)
 
             # Load call edges (direct + unresolved list for DI / ambiguous augmentation).
             unresolved_edges: list[tuple[str, str, str, str | None, int]] = []

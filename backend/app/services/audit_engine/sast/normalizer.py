@@ -12,6 +12,8 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 from defusedxml import ElementTree
 
+from app.utils.redaction import redact_secrets
+
 from ..blackboard.models import SastSignal
 
 LEVELS = ("info", "low", "medium", "high", "critical")
@@ -94,13 +96,18 @@ def _cluster(path: str, line: int, family: str) -> str:
 def make_signal(
     tool, rule, path, start, end, message, severity, cwe=None, snippet=""
 ) -> SastSignal:
+    from ..vuln_db.iac_secrets import redact_secret_text
+
     path = _path(path)
     rule = str(rule)
-    cwe = _cwe(cwe, f"{rule} {message or ''}")
+    raw_message = message or rule
+    cwe = _cwe(cwe, f"{rule} {raw_message}")
     line = max(1, int(start or 1))
     end = max(line, int(end or line))
     key = _cluster(path, line, cwe or rule.casefold())
     signal_id = sha256(f"{tool}|{rule}|{path}|{line}|{end}".encode()).hexdigest()
+    clean_message = redact_secret_text(redact_secrets(str(raw_message)))
+    clean_snippet = redact_secret_text(redact_secrets(str(snippet or "")))
     return SastSignal(
         signal_id=signal_id,
         cluster_key=key,
@@ -111,8 +118,8 @@ def make_signal(
         file_path=path,
         line_start=line,
         line_end=end,
-        message=message or rule,
-        snippet=snippet or "",
+        message=clean_message,
+        snippet=clean_snippet,
     )
 
 

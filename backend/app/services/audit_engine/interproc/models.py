@@ -530,6 +530,9 @@ class _FieldEdge:
     display_path: str | None = None
     excluded_fields: frozenset[str] = frozenset()
     closure_hops: tuple[dict[str, Any], ...] = ()
+    sanitized: bool = False
+    sanitizer_notes: tuple[str, ...] = ()
+    call_line: int | None = None
 
 
 @dataclass(slots=True)
@@ -554,8 +557,8 @@ class _FuncMeta:
     field_callee_edges: list[_FieldEdge] = field(default_factory=list)
     edge_sanitizers: dict[tuple[int, str, int], list[str]] = field(default_factory=dict)
     edge_weak_notes: dict[tuple[int, str, int], list[str]] = field(default_factory=dict)
-    field_edge_sanitizers: dict[tuple[int, str, str, int, str], list[str]] = field(default_factory=dict)
-    field_edge_weak_notes: dict[tuple[int, str, str, int, str], list[str]] = field(default_factory=dict)
+    field_edge_sanitizers: dict[tuple[Any, ...], list[str]] = field(default_factory=dict)
+    field_edge_weak_notes: dict[tuple[Any, ...], list[str]] = field(default_factory=dict)
     edge_lines: dict[tuple[int, str, int], int] = field(default_factory=dict)
     edge_kinds: dict[str, str] = field(default_factory=dict)
     edge_confidences: dict[str, float] = field(default_factory=dict)
@@ -583,7 +586,16 @@ class _FuncMeta:
         )
         fedge_fp = tuple(
             sorted(
-                (e.src_idx, e.src_field, e.dst_id, e.dst_idx, e.dst_field, tuple(sorted(e.excluded_fields)))
+                (
+                    e.src_idx,
+                    e.src_field,
+                    e.dst_id,
+                    e.dst_idx,
+                    e.dst_field,
+                    tuple(sorted(e.excluded_fields)),
+                    e.sanitized,
+                    e.sanitizer_notes,
+                )
                 for e in self.field_callee_edges
             )
         )

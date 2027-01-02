@@ -414,19 +414,38 @@ def _trace_chains(
                     continue
                 if any(h["symbol_id"] == dst_id for h in hops):
                     continue
-                fkey = (fedge.src_idx, fedge.src_field, dst_id, dst_idx, fedge.dst_field)
-                ekey = (fedge.src_idx, dst_id, dst_idx)
-                edge_san = cur_meta.field_edge_sanitizers.get(fkey, ()) or (
-                    cur_meta.edge_sanitizers.get(ekey, ())
-                    if not fedge.src_field and not fedge.dst_field
-                    else ()
+                fkey = (
+                    fedge.src_idx,
+                    fedge.src_field,
+                    dst_id,
+                    dst_idx,
+                    fedge.dst_field,
+                    fedge.sanitized,
+                    fedge.sanitizer_notes,
                 )
+                ekey = (fedge.src_idx, dst_id, dst_idx)
+                if fedge.sanitized:
+                    edge_san = (
+                        cur_meta.field_edge_sanitizers.get(fkey, ())
+                        or fedge.sanitizer_notes
+                        or (
+                            cur_meta.edge_sanitizers.get(ekey, ())
+                            if not fedge.src_field and not fedge.dst_field
+                            else ()
+                        )
+                    )
+                else:
+                    edge_san = ()
                 edge_weak = cur_meta.field_edge_weak_notes.get(fkey, ()) or (
                     cur_meta.edge_weak_notes.get(ekey, ())
-                    if not fedge.src_field and not fedge.dst_field
+                    if not fedge.sanitized and not fedge.src_field and not fedge.dst_field
                     else ()
                 )
-                call_line = cur_meta.edge_lines.get(ekey, cur_meta.line_start)
+                call_line = (
+                    fedge.call_line
+                    if fedge.call_line is not None
+                    else cur_meta.edge_lines.get(ekey, cur_meta.line_start)
+                )
                 edge_kind = cur_meta.edge_kinds.get(dst_id, "direct")
                 edge_conf = cur_meta.edge_confidences.get(dst_id, 0.9)
                 if edge_kind == "ambiguous_candidate":

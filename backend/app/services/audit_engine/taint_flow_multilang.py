@@ -2472,21 +2472,31 @@ class _TaintAnalyzer:
             found_sans, checked_vars = self._check_guard_condition(cond_txt, cond)
             for s in found_sans:
                 self._add_unique(self.sanitizers, s)
-            if found_sans and checked_vars and self._has_early_exit(conseq):
-                if self._is_negative_guard(cond_txt):
+            is_neg = self._is_negative_guard(cond_txt)
+            if found_sans and checked_vars:
+                if is_neg and self._has_early_exit(conseq):
+                    saved = {k: set(v) for k, v in self.env.items()}
+                    if conseq is not None:
+                        self._walk_stmt(conseq)
+                    self.env = saved
+                    if alt is not None:
+                        for v in checked_vars:
+                            self._assign(v, set())
+                        self._walk_stmt(alt)
+                        self.env = saved
                     for v in checked_vars:
                         self._assign(v, set())
-                return
-            if found_sans and checked_vars and not self._is_negative_guard(cond_txt):
-                saved = {k: set(v) for k, v in self.env.items()}
-                for v in checked_vars:
-                    self._assign(v, set())
-                if conseq is not None:
-                    self._walk_stmt(conseq)
-                self.env = saved
-                if alt is not None:
-                    self._walk_stmt(alt)
-                return
+                    return
+                if not is_neg:
+                    saved = {k: set(v) for k, v in self.env.items()}
+                    for v in checked_vars:
+                        self._assign(v, set())
+                    if conseq is not None:
+                        self._walk_stmt(conseq)
+                    self.env = saved
+                    if alt is not None:
+                        self._walk_stmt(alt)
+                    return
             if conseq is not None:
                 self._walk_stmt(conseq)
             if alt is not None:

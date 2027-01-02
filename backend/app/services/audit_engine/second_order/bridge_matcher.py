@@ -484,21 +484,23 @@ def _bfs_supergraph_routes(
         node = symbols.get(cur_id)
         cur_short = default_short
         if node is not None:
+            n_kind = str(getattr(node, "kind", "") or "")
             n_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(getattr(node, "file_path", ""))
             n_name = str(getattr(node, "name", "") or "")
             n_qname = str(getattr(node, "qualified_name", "") or "")
             n_line = int(getattr(node, "line_start", 0) or 0)
             cur_short = _so_attr("_short_symbol", _short_symbol)(n_qname or n_name) or default_short
-            matched = _so_attr("_match_routes_direct", _match_routes_direct)(n_file, n_qname or n_name, n_line, route_idx)
-            if not matched and n_name and n_name != n_qname:
-                matched = _so_attr("_match_routes_direct", _match_routes_direct)(n_file, n_name, n_line, route_idx)
-            if matched:
-                found_routes.update(matched)
-            elif getattr(node, "is_entrypoint", False):
-                if not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(n_file) and not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(
-                    n_qname or n_name
-                ):
-                    found_routes.add(f"ENTRYPOINT {n_qname or n_name}")
+            if n_kind not in {"class", "interface", "struct", "module"}:
+                matched = _so_attr("_match_routes_direct", _match_routes_direct)(n_file, n_qname or n_name, n_line, route_idx)
+                if not matched and n_name and n_name != n_qname:
+                    matched = _so_attr("_match_routes_direct", _match_routes_direct)(n_file, n_name, n_line, route_idx)
+                if matched:
+                    found_routes.update(matched)
+                elif getattr(node, "is_entrypoint", False):
+                    if not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(n_file) and not _so_attr("_INTERNAL_WRITER_RE", _INTERNAL_WRITER_RE).search(
+                        n_qname or n_name
+                    ):
+                        found_routes.add(f"ENTRYPOINT {n_qname or n_name}")
 
         if depth >= _so_attr("_MAX_CALL_HOPS", _MAX_CALL_HOPS):
             continue
@@ -548,6 +550,8 @@ def _trace_supergraph_routes(
     for sid in candidate_ids:
         node = symbols.get(sid)
         if node is None:
+            continue
+        if str(getattr(node, "kind", "") or "") in {"class", "interface", "struct", "module"}:
             continue
         node_file = _so_attr("_normalize_rel_path", _normalize_rel_path)(getattr(node, "file_path", ""))
         if node_file != file_path:
@@ -698,6 +702,8 @@ def _classify_writes(
                 file_texts=file_texts,
                 spans_by_file=spans_by_file,
             )
+            if rw.explicit_internal:
+                sg_routes = [r for r in sg_routes if not r.startswith("ENTRYPOINT ")]
             if sg_routes:
                 return True, sg_routes
             if rw.explicit_internal:

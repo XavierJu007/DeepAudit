@@ -11,6 +11,8 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
+import uuid
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +51,7 @@ _ECOSYSTEM_CANONICAL: dict[str, str] = {
     "nuget": "NuGet",
 }
 _VALID_SEVERITIES = frozenset(_SEVERITY_RANK)
+_BUNDLE_LOCK = threading.RLock()
 
 _V26_KNOWLEDGE_CARDS: tuple[dict[str, Any], ...] = (
     {
@@ -842,22 +845,27 @@ class OfflineVulnDbStore:
         # 3. User-imported OSV bundles
         bundles: list[dict[str, Any]] = []
         bundles_dir = self._bundles_dir
-        if bundles_dir.is_dir() and not bundles_dir.is_symlink():
-            try:
-                resolved_bundles = bundles_dir.resolve(strict=True)
-                for entry in sorted(bundles_dir.iterdir(), key=lambda p: p.name):
-                    if not entry.is_dir() or entry.is_symlink():
-                        continue
-                    if not _BUNDLE_ID_RE.fullmatch(entry.name):
-                        continue
-                    resolved_entry = entry.resolve(strict=True)
-                    if not resolved_entry.is_relative_to(resolved_bundles):
-                        continue
-                    manifest_path = resolved_entry / "manifest.json"
-                    advisories_path = resolved_entry / "advisories.json"
-                    if not manifest_path.is_file() or not advisories_path.is_file():
-                        continue
+        with _BUNDLE_LOCK:
+            if bundles_dir.is_dir() and not bundles_dir.is_symlink():
+                try:
+                    resolved_bundles = bundles_dir.resolve(strict=True)
+                    entries = sorted(bundles_dir.iterdir(), key=lambda p: p.name)
+                except OSError as exc:
+                    logger.warning("Failed to inspect imported vuln_db bundles: %s", type(exc).__name__)
+                    entries = []
+                for entry in entries:
                     try:
+                        if not entry.is_dir() or entry.is_symlink():
+                            continue
+                        if not _BUNDLE_ID_RE.fullmatch(entry.name):
+                            continue
+                        resolved_entry = entry.resolve(strict=True)
+                        if not resolved_entry.is_relative_to(resolved_bundles):
+                            continue
+                        manifest_path = resolved_entry / "manifest.json"
+                        advisories_path = resolved_entry / "advisories.json"
+                        if not manifest_path.is_file() or not advisories_path.is_file():
+                            continue
                         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                         advisories = json.loads(advisories_path.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError):
@@ -882,8 +890,6 @@ class OfflineVulnDbStore:
                                 rec["package"].lower(),
                             )
                             cves_by_key[key] = rec
-            except OSError as exc:
-                logger.warning("Failed to inspect imported vuln_db bundles: %s", type(exc).__name__)
 
         # 4. Optional private pack overlay (never exposes pack filesystem path)
         active_pack = (
@@ -937,34 +943,33 @@ class OfflineVulnDbStore:
             "imported_at": imported_at,
         }
 
-        bundles_dir = self._bundles_dir
-        bundles_dir.mkdir(parents=True, exist_ok=True)
-        staging_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=bundles_dir))
-        backup_dir: Path | None = None
-        target_dir = bundles_dir / bundle_id
-        try:
-            (staging_dir / "advisories.json").write_text(
-                json.dumps(advisories, ensure_ascii=False), encoding="utf-8"
-            )
-            (staging_dir / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            if target_dir.exists():
-                backup_dir = bundles_dir / f".bak-{bundle_id}-{os.getpid()}"
-                if backup_dir.exists():
+        with _BUNDLE_LOCK:
+            bundles_dir = self._bundles_dir
+            bundles_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=bundles_dir))
+            backup_dir: Path | None = None
+            target_dir = bundles_dir / bundle_id
+            try:
+                (staging_dir / "advisories.json").write_text(
+                    json.dumps(advisories, ensure_ascii=False), encoding="utf-8"
+                )
+                (staging_dir / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                if target_dir.exists():
+                    backup_dir = bundles_dir / f".bak-{bundle_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                    os.replace(target_dir, backup_dir)
+                os.replace(staging_dir, target_dir)
+                if backup_dir is not None:
                     shutil.rmtree(backup_dir, ignore_errors=True)
-                os.replace(target_dir, backup_dir)
-            os.replace(staging_dir, target_dir)
-            if backup_dir is not None:
-                shutil.rmtree(backup_dir, ignore_errors=True)
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                os.replace(backup_dir, target_dir)
-            if staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+                    os.replace(backup_dir, target_dir)
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
 
-        self._reload()
+            self._reload()
         return {
             "bundle": manifest,
             "imported_count": len(advisories),
@@ -975,22 +980,23 @@ class OfflineVulnDbStore:
         """Delete a user-imported bundle by validated ID (path-traversal safe)."""
         if not isinstance(bundle_id, str) or not _BUNDLE_ID_RE.fullmatch(bundle_id):
             return False
-        bundles_dir = self._bundles_dir
-        if not bundles_dir.is_dir() or bundles_dir.is_symlink():
-            return False
-        target = bundles_dir / bundle_id
-        if not target.exists() or target.is_symlink():
-            return False
-        try:
-            resolved_root = bundles_dir.resolve(strict=True)
-            resolved_target = target.resolve(strict=True)
-        except OSError:
-            return False
-        if not resolved_target.is_relative_to(resolved_root) or not resolved_target.is_dir():
-            return False
-        shutil.rmtree(resolved_target)
-        self._reload()
-        return True
+        with _BUNDLE_LOCK:
+            bundles_dir = self._bundles_dir
+            if not bundles_dir.is_dir() or bundles_dir.is_symlink():
+                return False
+            target = bundles_dir / bundle_id
+            if not target.exists() or target.is_symlink():
+                return False
+            try:
+                resolved_root = bundles_dir.resolve(strict=True)
+                resolved_target = target.resolve(strict=True)
+            except OSError:
+                return False
+            if not resolved_target.is_relative_to(resolved_root) or not resolved_target.is_dir():
+                return False
+            shutil.rmtree(resolved_target)
+            self._reload()
+            return True
 
     def stats(self) -> dict[str, Any]:
         """Return sanitized aggregate DB stats with zero host filesystem paths."""

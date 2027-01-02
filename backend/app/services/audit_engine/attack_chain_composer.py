@@ -34,7 +34,7 @@ _TRANSITIONS: dict[str, tuple[str, ...]] = {
 _CONFIDENCE_RANK = {"confirmed": 3, "supported": 2, "candidate": 1}
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _RANK_TO_SEVERITY = {4: "critical", 3: "high", 2: "medium", 1: "low"}
-_DYNAMIC_TIERS = frozenset({"tier_a_poc", "tier_b_script"})
+_DYNAMIC_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 
 _CWE_RE = re.compile(r"\bCWE-(\d+)\b", re.I)
 
@@ -1231,7 +1231,9 @@ def compose_attack_chains(
                 line_start=int(data["line_start"]) if data.get("line_start") is not None else None,
                 line_end=int(data["line_end"]) if data.get("line_end") is not None else None,
                 hard_gate_passed=bool(data.get("hard_gate_passed")),
-                dynamically_confirmed=(tier in _DYNAMIC_TIERS and v_status == "confirmed"),
+                dynamically_confirmed=(
+                    tier in _DYNAMIC_TIERS and v_status in {"confirmed", "live_confirmed"}
+                ),
                 evidence_refs=_evidence_refs(data, steps),
                 assets=frozenset(extract_shared_assets(data, route_matrix=effective_route_matrix)),
                 source_kind="finding",

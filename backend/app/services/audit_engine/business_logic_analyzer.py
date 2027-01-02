@@ -489,7 +489,7 @@ _NUMERIC_INPUT_RE = re.compile(
     rf"|(?:c|ctx)\.(?:Query|DefaultQuery|PostForm|QueryParam|FormValue)\s*\(\s*[\"']({_NUMERIC_FIELD_NAMES})[\"']"
     rf"|r\.(?:FormValue|URL\.Query\(\)\.Get)\s*\(\s*[\"']({_NUMERIC_FIELD_NAMES})[\"']"
     rf"|req\.(?:body|query)\.({_NUMERIC_FIELD_NAMES})\b"
-    rf"|\b(?:payload|body|data|req|dto|input|cmd|form|params|orderReq|order_req)\.(?:({_NUMERIC_FIELD_NAMES})\b|get(UnitPrice|Price|Amount|Quantity|Qty|Discount|Total|Fee|Rate|Subtotal|Tax|Tip|Cost)\s*\())",
+    rf"|\b(?:payload|body|data|req|dto|input|cmd|form|params|orderReq|order_req)\.(?:({_NUMERIC_FIELD_NAMES})\b|(get(?:UnitPrice|Price|Amount|Quantity|Qty|Discount|Total|Fee|Rate|Subtotal|Tax|Tip|Cost))\s*\())",
     re.I,
 )
 _NUMERIC_SIG_PARAM_RE = re.compile(
@@ -1649,14 +1649,16 @@ def _detect_numeric_tampering(
     rel = route["file_path"]
     combined = f"{header_text}\n{body_text}"
     fields: dict[str, str] = {}
+    getter_names: dict[str, set[str]] = {}
 
     for m in _NUMERIC_INPUT_RE.finditer(body_text):
         raw = next((g for g in m.groups() if g), "")
         if not raw:
             continue
-        if raw.startswith("get"):
+        if raw.startswith("get") and len(raw) > 3:
             norm = raw[3:]
             key = norm[:1].lower() + norm[1:]
+            getter_names.setdefault(key.lower(), set()).add(raw)
         else:
             key = raw
         fields.setdefault(key.lower(), key)
@@ -1682,7 +1684,9 @@ def _detect_numeric_tampering(
     has_billing_call = bool(_NUMERIC_BILLING_CALL_RE.search(body_text))
 
     # Build simple alias map: local_var = payload.price -> check bounds on local_var too.
-    aliases: dict[str, set[str]] = {k: {v} for k, v in fields.items()}
+    aliases: dict[str, set[str]] = {
+        k: {v, *getter_names.get(k, ())} for k, v in fields.items()
+    }
     for low_key, orig_name in fields.items():
         for am in re.finditer(
             rf"\b([A-Za-z_]\w*)\s*=(?!=)\s*[^\n;]*\b(?:{re.escape(orig_name)}|get{re.escape(orig_name[:1].upper() + orig_name[1:])})\b",
@@ -1699,7 +1703,7 @@ def _detect_numeric_tampering(
         for nm in names:
             esc = re.escape(nm)
             if re.search(
-                rf"\b{esc}\b\s*{_NUMERIC_USE_OP_RE}|{_NUMERIC_USE_OP_RE}\s*[\w.]*\b{esc}\b",
+                rf"\b{esc}\b\s*(?:\(\s*\))?\s*{_NUMERIC_USE_OP_RE}|{_NUMERIC_USE_OP_RE}\s*[\w.]*\b{esc}\b",
                 body_text,
             ):
                 used = True
@@ -1707,14 +1711,14 @@ def _detect_numeric_tampering(
             if has_billing_call and re.search(
                 r"\b(?:charge|pay|bill|transfer|withdraw|refund|debit|credit|checkout|"
                 r"createOrder|create_order|place_order|placeOrder|invoice|createPayment|"
-                rf"paymentIntent|stripe|save|saveAndFlush|create|insert|update|Updates|Create|Save|execute)\s*\([^)]*\b{esc}\b",
+                rf"paymentIntent|stripe|save|saveAndFlush|create|insert|update|Updates|Create|Save|execute)\s*\([^;\n]*\b{esc}\b",
                 body_text,
                 re.I,
             ):
                 used = True
                 break
             if re.search(
-                rf"\.\s*(?:total|amount|price|balance|subtotal|fee|discount|charge)\s*=(?!=)\s*[^\n;]*\b{esc}\b",
+                rf"(?:\.\s*(?:total|amount|price|balance|subtotal|fee|discount|charge)\s*=(?!=)|\.\s*set(?:Total|Amount|Price|Balance|Subtotal|Fee|Discount|Charge)\s*\()[^\n;]*\b{esc}\b",
                 body_text,
                 re.I,
             ):
@@ -1728,12 +1732,12 @@ def _detect_numeric_tampering(
             # If handler explicitly compares client field against server price or ignores client field, suppress.
             if any(
                 re.search(
-                    rf"\b{re.escape(nm)}\b\s*(?:==|!=|===|!==|\.compareTo\s*\(|\.equals\s*\()\s*[^\n]*(?:product|item|sku|catalog|plan|tariff|pricing)",
+                    rf"\b{re.escape(nm)}\b\s*(?:\(\s*\))?\s*(?:==|!=|===|!==|\.compareTo\s*\(|\.equals\s*\()\s*[^\n]*(?:product|item|sku|catalog|plan|tariff|pricing)",
                     body_text,
                     re.I,
                 )
                 or re.search(
-                    rf"(?:product|item|sku|catalog|plan|tariff|pricing)\.(?:price|unit_price|unitPrice|cost|rate|fee|discount|getPrice)\s*(?:==|!=|===|!==|\.compareTo\s*\(|\.equals\s*\()\s*[^\n]*\b{re.escape(nm)}\b",
+                    rf"(?:product|item|sku|catalog|plan|tariff|pricing)\.(?:price|unit_price|unitPrice|cost|rate|fee|discount|getPrice|getUnitPrice|getRate)\s*(?:\(\s*\))?\s*(?:==|!=|===|!==|\.compareTo\s*\(|\.equals\s*\()\s*[^\n]*\b{re.escape(nm)}\b",
                     body_text,
                     re.I,
                 )

@@ -287,17 +287,18 @@ class _FunctionFlowWalker:
         self.field_callee_edges: list[_FieldEdge] = []
         self.edge_sanitizers: dict[tuple[int, str, int], set[str]] = defaultdict(set)
         self.edge_weak_notes: dict[tuple[int, str, int], set[str]] = defaultdict(set)
-        self.field_edge_sanitizers: dict[tuple[int, str, str, int, str], set[str]] = defaultdict(set)
-        self.field_edge_weak_notes: dict[tuple[int, str, str, int, str], set[str]] = defaultdict(set)
+        self.field_edge_sanitizers: dict[tuple[Any, ...], set[str]] = defaultdict(set)
+        self.field_edge_weak_notes: dict[tuple[Any, ...], set[str]] = defaultdict(set)
         self.edge_lines: dict[tuple[int, str, int], int] = {}
         self._callee_edge_seen: set[tuple[int, str, int]] = set()
-        self._field_edge_seen: set[tuple[int, str, str, int, str]] = set()
+        self._field_edge_seen: set[tuple[Any, ...]] = set()
         self.sanitized_params: set[int] = set()
         self.strong_guards: list[str] = []
 
         self.local_closures: dict[str, tuple[str, list[str], Node, dict[str, Any]]] = {}
         self._called_closures: set[str] = set()
         self._active_closure_stack: list[dict[str, Any]] = []
+        self._closure_return_stack: list[_FlowValue] = []
         self._visited_closure_nodes: set[int] = set()
 
         self._targets_by_name: dict[str, list[_EdgeTarget]] = defaultdict(list)
@@ -628,8 +629,31 @@ class _FunctionFlowWalker:
         self._active_closure_stack.append(hop)
         ret = _FlowValue()
         try:
-            if body.type in {"block", "statement_block", "compound_statement", "function_body"}:
-                self._walk_stmt(body)
+            if body.type in {
+                "block",
+                "statement_block",
+                "compound_statement",
+                "function_body",
+                "statements",
+            }:
+                self._closure_return_stack.append(_FlowValue())
+                try:
+                    self._walk_stmt(body)
+                    if self.lang == "rust":
+                        children = [c for c in body.named_children if c.type not in _COMMENT_TYPES]
+                        if children and children[-1].type not in {
+                            "expression_statement",
+                            "let_declaration",
+                            "return_statement",
+                            "if_expression",
+                            "match_expression",
+                            "unsafe_block",
+                        }:
+                            self._closure_return_stack[-1] = self._closure_return_stack[-1].merge(
+                                self._eval_expr(children[-1])
+                            )
+                finally:
+                    ret = self._closure_return_stack.pop()
             else:
                 ret = self._eval_expr(body)
         finally:
@@ -1007,7 +1031,8 @@ class _FunctionFlowWalker:
             *,
             is_san: bool,
         ) -> None:
-            fkey = (p, sf, target_id, dst_idx, dst_field)
+            san_key = tuple(sorted(notes)) if is_san else ()
+            fkey = (p, sf, target_id, dst_idx, dst_field, is_san, san_key)
             disp = arg_flow.display_path or (
                 join_access_path(self.param_names[p], sf)
                 if 0 <= p < len(self.param_names) and sf
@@ -1025,6 +1050,9 @@ class _FunctionFlowWalker:
                         display_path=disp,
                         excluded_fields=excluded_fields,
                         closure_hops=active_closures,
+                        sanitized=is_san,
+                        sanitizer_notes=san_key,
+                        call_line=abs_line,
                     )
                 )
             if notes:
@@ -1397,13 +1425,17 @@ class _FunctionFlowWalker:
                     self._add_guard("allowed_classes=false")
                 return _FlowValue()
             if receiver is None and bare == "input":
-                return _FlowValue(raw={_IMPLICIT_SOURCE})
+                return _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=callee or bare)
             if receiver is not None and bare in _PHP_REQUEST_METHODS:
                 recv_key = _normalize_var_key(receiver, "php")
                 recv_low = (recv_key or _node_text(receiver)).strip().lower()
                 if recv_key in self.php_request_vars or recv_low in {"$request", "$req", "request", "req"}:
                     existing = self._lookup(recv_key) if recv_key else _FlowValue()
-                    return existing if not existing.is_empty() else _FlowValue(raw={_IMPLICIT_SOURCE})
+                    return (
+                        existing
+                        if not existing.is_empty()
+                        else _FlowValue.from_origin(_IMPLICIT_SOURCE, "", display_path=callee or bare)
+                    )
             if bare in _PHP_SQL_METHODS and ("DB::" in callee or "Db::" in callee or bare in {"whereRaw", "selectRaw", "orderByRaw", "havingRaw"}):
                 return self._eval_sql_call(abs_line, callee or bare, receiver, args)
 
@@ -1945,22 +1977,30 @@ class _FunctionFlowWalker:
             cond_txt = _node_text(cond)
             strong_labels, weak_labels, checked_vars = self._check_guard_condition(cond_txt, cond)
             is_neg = self._is_negative_guard(cond_txt)
-            if (strong_labels or weak_labels) and checked_vars and self._has_early_exit(conseq):
-                if is_neg:
+            if (strong_labels or weak_labels) and checked_vars:
+                if is_neg and self._has_early_exit(conseq):
+                    saved = self._clone_env()
+                    if conseq is not None:
+                        self._walk_stmt(conseq)
+                    self.env = saved
+                    if alt is not None:
+                        self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
+                        self._walk_stmt(alt)
+                        self.env = saved
                     self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
-                return
-            if (strong_labels or weak_labels) and checked_vars and not is_neg:
-                saved = self._clone_env()
-                self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
-                if conseq is not None:
-                    self._walk_stmt(conseq)
-                after_conseq = self._clone_env()
-                self.env = saved
-                if alt is not None:
-                    self._walk_stmt(alt)
-                    if self._has_early_exit(alt):
-                        self.env = after_conseq
-                return
+                    return
+                if not is_neg:
+                    saved = self._clone_env()
+                    self._apply_guard_to_vars(checked_vars, strong_labels, weak_labels)
+                    if conseq is not None:
+                        self._walk_stmt(conseq)
+                    after_conseq = self._clone_env()
+                    self.env = saved
+                    if alt is not None:
+                        self._walk_stmt(alt)
+                        if self._has_early_exit(alt):
+                            self.env = after_conseq
+                    return
             if conseq is not None:
                 self._walk_stmt(conseq)
             if alt is not None:
@@ -2040,7 +2080,11 @@ class _FunctionFlowWalker:
                         ckind, cparams, cbody, c_hop = self.local_closures[cname]
                         self._invoke_closure(ckind, child, cparams, cbody, [], hop_override=c_hop)
                         continue
-                self._record_return(self._eval_expr(child))
+                flow = self._eval_expr(child)
+                if self._closure_return_stack:
+                    self._closure_return_stack[-1] = self._closure_return_stack[-1].merge(flow)
+                else:
+                    self._record_return(flow)
             return
 
         if ntype in {

@@ -8,6 +8,8 @@ import posixpath
 import re
 import shutil
 import subprocess
+import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,8 +23,10 @@ from .intelligence.search import AST_LANGUAGES
 
 MAX_PATTERN_LENGTH = 256
 MAX_SNIPPET_CHARS = 400
+_SWEEP_DEADLINE_SECS = 5.0
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?{]|[+*]\s*[+*]")
 _AST_METAVAR_RE = re.compile(r"\$\$\$|\$[A-Z_][A-Z0-9_]*")
+_BRACE_QUANT_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 
 _GENERIC_CALL_NAMES = frozenset(
     {
@@ -138,7 +142,93 @@ class VariantMatch:
         }
 
 
-def validate_custom_pattern(pattern: str) -> tuple[str, bool]:
+def _has_unsafe_regex_nesting(pattern: str) -> bool:
+    """Reject quantified groups containing inner quantifiers or alternations, and unbalanced parens."""
+    stack: list[dict[str, bool]] = []
+    in_class = False
+    last_was_group = False
+    prev_group: dict[str, bool] | None = None
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            last_was_group = False
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            last_was_group = False
+            continue
+        if ch == "[":
+            in_class = True
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            i = j
+            last_was_group = False
+            continue
+        if ch == "(":
+            stack.append({"has_quant": False, "has_alt": False})
+            i += 1
+            if i < n and pattern[i] == "?":
+                i += 1
+            last_was_group = False
+            continue
+        if ch == ")":
+            if not stack:
+                return True
+            prev_group = stack.pop()
+            if stack:
+                if prev_group["has_quant"]:
+                    stack[-1]["has_quant"] = True
+                if prev_group["has_alt"]:
+                    stack[-1]["has_alt"] = True
+            last_was_group = True
+            i += 1
+            continue
+        if ch == "|":
+            if stack:
+                stack[-1]["has_alt"] = True
+            last_was_group = False
+            i += 1
+            continue
+        quant_multi: bool | None = None
+        if ch in {"*", "+"}:
+            quant_multi = True
+            i += 1
+        elif ch == "?":
+            quant_multi = False
+            i += 1
+        elif ch == "{":
+            bm = _BRACE_QUANT_RE.match(pattern, i)
+            if bm is not None:
+                min_rep = int(bm.group(1))
+                max_str = bm.group(2)
+                quant_multi = (max_str is not None and (max_str == "" or int(max_str) > 1)) or (
+                    max_str is None and min_rep > 1
+                )
+                i = bm.end()
+        if quant_multi is not None:
+            if i < n and pattern[i] in {"?", "+"}:
+                i += 1
+            if last_was_group and prev_group is not None:
+                if quant_multi and (prev_group["has_quant"] or prev_group["has_alt"]):
+                    return True
+            if stack:
+                stack[-1]["has_quant"] = True
+            last_was_group = False
+            continue
+        last_was_group = False
+        i += 1
+    return bool(stack)
+
+
+def validate_custom_pattern(pattern: str, *, allow_ast_grep: bool = True) -> tuple[str, bool]:
     """Validate a caller-supplied search pattern for length, syntax, and ReDoS safety.
 
     Returns (cleaned_pattern, is_ast_grep_pattern).
@@ -153,11 +243,11 @@ def validate_custom_pattern(pattern: str) -> tuple[str, bool]:
     if "\x00" in cleaned:
         raise ValueError("custom_pattern must not contain NUL bytes")
 
-    if _AST_METAVAR_RE.search(cleaned):
-        return cleaned, True
+    if _NESTED_QUANTIFIER_RE.search(cleaned) or _has_unsafe_regex_nesting(cleaned):
+        raise ValueError("custom_pattern contains unsafe nested quantifiers or syntax")
 
-    if _NESTED_QUANTIFIER_RE.search(cleaned):
-        raise ValueError("custom_pattern contains nested quantifiers and was rejected for safety")
+    if allow_ast_grep and _AST_METAVAR_RE.search(cleaned):
+        return cleaned, True
 
     try:
         re.compile(cleaned)
@@ -299,7 +389,7 @@ def _iter_source_files(root: Path) -> list[tuple[str, Path]]:
         except OSError:
             return
         with entries:
-            for entry in entries:
+            for entry in sorted(entries, key=lambda e: e.name):
                 rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
                 if entry.name in EXCLUDE_DIRS:
                     continue
@@ -433,33 +523,68 @@ def sweep_workspace_variants(
     norm_origin = _normalize_rel_path(origin_file_path)
     origin_suffix = PurePosixPath(norm_origin).suffix.lower() if norm_origin else ""
     origin_lang = LANGUAGE_BY_SUFFIX.get(origin_suffix, "")
+    source_files = _iter_source_files(workspace_root)
 
-    if is_ast_grep_pattern and origin_lang:
-        ast_hits = _try_ast_grep_sweep(
-            workspace_root,
-            pattern=pattern,
-            language=origin_lang,
-            project_id=project_id,
-            project_name=project_name,
-            origin_project_id=origin_project_id,
-            origin_file_path=norm_origin,
-            origin_line_start=origin_line_start,
-            origin_line_end=origin_line_end,
-            origin_suffix=origin_suffix,
-            max_matches=max_matches,
-        )
-        if ast_hits is not None:
-            return "ast_grep", ast_hits
+    if is_ast_grep_pattern:
+        target_langs: list[str] = []
+        if origin_lang and origin_lang.lower() in AST_LANGUAGES:
+            target_langs = [origin_lang]
+        elif not origin_lang:
+            lang_counts: Counter[str] = Counter()
+            for rel_path, _ in source_files:
+                lang = LANGUAGE_BY_SUFFIX.get(PurePosixPath(rel_path).suffix.lower(), "")
+                if lang and lang.lower() in AST_LANGUAGES:
+                    lang_counts[lang] += 1
+            target_langs = [lang for lang, _ in lang_counts.most_common(3)]
+            if not target_langs:
+                raise ValueError(
+                    "ast-grep pattern requires an origin file language or supported source files"
+                )
+        if target_langs:
+            agg_hits: list[VariantMatch] = []
+            ran_ast = False
+            for lang in target_langs:
+                ast_hits = _try_ast_grep_sweep(
+                    workspace_root,
+                    pattern=pattern,
+                    language=lang,
+                    project_id=project_id,
+                    project_name=project_name,
+                    origin_project_id=origin_project_id,
+                    origin_file_path=norm_origin,
+                    origin_line_start=origin_line_start,
+                    origin_line_end=origin_line_end,
+                    origin_suffix=origin_suffix,
+                    max_matches=max_matches,
+                )
+                if ast_hits is not None:
+                    ran_ast = True
+                    agg_hits.extend(ast_hits)
+            if ran_ast:
+                agg_hits.sort(
+                    key=lambda m: (
+                        -m.score,
+                        m.project_id != origin_project_id,
+                        m.file_path,
+                        m.line_start,
+                    )
+                )
+                return "ast_grep", agg_hits[:max_matches]
 
     regex_pattern = re.escape(pattern) if is_ast_grep_pattern else pattern
     compiled = re.compile(regex_pattern)
+    deadline = time.monotonic() + _SWEEP_DEADLINE_SECS
 
     matches: list[VariantMatch] = []
-    for rel_path, abs_path in _iter_source_files(workspace_root):
+    for rel_path, abs_path in source_files:
+        if time.monotonic() > deadline:
+            break
         lines = _read_text_file(abs_path)
         if not lines:
             continue
         for idx, line in enumerate(lines, start=1):
+            if idx % 256 == 0 and time.monotonic() > deadline:
+                break
             if not compiled.search(line):
                 continue
             if _is_origin_duplicate(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -1118,6 +1119,7 @@ def _check_probe_survival(
     probe: _Probe,
     result: dict[str, Any],
     snippet_lower: str,
+    benign_result: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     kind = result.get("kind")
     if kind in {"value_error", "none", "error"}:
@@ -1142,9 +1144,33 @@ def _check_probe_survival(
             return True, "null byte survived sanitization"
         if output.startswith("/var/data_evil"):
             return True, "sibling-prefix path survived without separator boundary"
+        benign_base = ""
+        if isinstance(benign_result, dict) and benign_result.get("kind") == "str":
+            bval = str(benign_result.get("value") or "").replace("\\", "/")
+            if "/" in bval:
+                benign_base = posixpath.dirname(bval.rstrip("/"))
         for var in variants:
             if "../" in var or "..\\" in var or "..;" in var:
                 return True, f"traversal sequence survived ({probe.technique})"
+            norm_var = var.replace("\\", "/")
+            if benign_base and (
+                norm_var.startswith("/") or benign_base.startswith("/") or "/" in norm_var
+            ):
+                base_prefix = "/" if benign_base == "/" else f"{benign_base.rstrip('/')}/"
+                if norm_var != benign_base and not norm_var.startswith(base_prefix):
+                    if (
+                        norm_var.startswith("/")
+                        or "passwd" in norm_var.lower()
+                        or "secret" in norm_var.lower()
+                    ):
+                        return True, f"path escaped base directory ({probe.technique})"
+            if probe.technique == "joined_traversal" and norm_var.startswith("/"):
+                if (
+                    norm_var != "/var/data"
+                    and not norm_var.startswith("/var/data/")
+                    and "passwd" in norm_var.lower()
+                ):
+                    return True, f"joined traversal escaped base directory ({probe.technique})"
         return False, ""
 
     if sink_kind == "sql_injection":
@@ -1326,6 +1352,7 @@ def _run_concrete_probes(
             probe=probe,
             result=res,
             snippet_lower=snippet_lower,
+            benign_result=parsed.get("benign_result"),
         )
         if survived and len(surviving) < _MAX_SURVIVING_PAYLOADS:
             surviving.append(

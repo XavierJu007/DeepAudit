@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import posixpath
 import re
 from collections.abc import Callable
@@ -514,6 +515,79 @@ def _increment_task_finding_counters(task: AgentTask, severity: str) -> None:
         task.low_count = int(task.low_count or 0) + 1
 
 
+_MAX_TOOL_OUTPUT_CHARS = 8000
+_MAX_FENCED_INNER_CHARS = 6000
+_FENCED_BLOCK_RE = re.compile(
+    r"(<UNTRUSTED_CODE_([A-Za-z0-9_-]+)[^>]*>\n)([\s\S]*?)(\n?</UNTRUSTED_CODE_\2>)$"
+)
+
+
+def _clip_tool_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 20:
+        return text[: max(0, limit)]
+    return text[: limit - 16].rstrip() + "\n... [truncated]"
+
+
+def _serialize_tool_output(tool_out: dict[str, Any], max_chars: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
+    """Serialize tool output within ``max_chars`` while keeping valid JSON and intact fences."""
+    encoded = json.dumps(tool_out, ensure_ascii=False)
+    if len(encoded) <= max_chars:
+        return encoded
+
+    payload: dict[str, Any] = dict(tool_out)
+    for list_key in ("matches", "edges", "nodes"):
+        items = payload.get(list_key)
+        if isinstance(items, list) and items:
+            trimmed = list(items)
+            payload[list_key] = trimmed
+            payload["truncated"] = True
+            while trimmed and len(json.dumps(payload, ensure_ascii=False)) > max_chars:
+                trimmed.pop()
+            if len(json.dumps(payload, ensure_ascii=False)) <= max_chars:
+                return json.dumps(payload, ensure_ascii=False)
+
+    for str_key in ("content", "stdout", "stderr", "message", "summary", "error"):
+        val = payload.get(str_key)
+        if not isinstance(val, str) or not val:
+            continue
+        fenced_m = _FENCED_BLOCK_RE.search(val)
+        if fenced_m is not None:
+            prefix = val[: fenced_m.start()] + fenced_m.group(1)
+            inner = fenced_m.group(3)
+            suffix = fenced_m.group(4)
+            lo, hi = 0, len(inner)
+            best = prefix + suffix
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                clipped = _clip_tool_text(inner, mid)
+                payload[str_key] = prefix + clipped + suffix
+                if len(json.dumps(payload, ensure_ascii=False)) <= max_chars:
+                    best = payload[str_key]
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            payload[str_key] = best
+        else:
+            lo, hi = 0, len(val)
+            best_plain = ""
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                payload[str_key] = _clip_tool_text(val, mid)
+                if len(json.dumps(payload, ensure_ascii=False)) <= max_chars:
+                    best_plain = payload[str_key]
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            payload[str_key] = best_plain
+        encoded = json.dumps(payload, ensure_ascii=False)
+        if len(encoded) <= max_chars:
+            return encoded
+
+    return json.dumps({"error": "Tool output exceeded budget", "truncated": True}, ensure_ascii=False)
+
+
 async def _handle_propose_finding(
     db: AsyncSession,
     *,
@@ -832,14 +906,24 @@ async def ask_copilot(
 
         if name == "read_code":
             try:
+                raw_start = args.get("start_line")
+                raw_end = args.get("end_line")
+                if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                    raise ValueError("Line bounds must be integers")
+                start_val = 1 if raw_start is None else int(raw_start)
+                end_val = (start_val + 119) if raw_end is None else int(raw_end)
+            except (TypeError, ValueError):
+                return {"error": "start_line and end_line must be integers"}, "Invalid line range"
+            try:
                 rel, lines = await asyncio.to_thread(
                     read_source_file_lines, workspace_root, str(args.get("file_path") or "")
                 )
             except (ValueError, FileNotFoundError, OSError) as exc:
                 return {"error": str(exc)}, f"Failed to read {args.get('file_path')}: {exc}"
-            start = max(1, int(args.get("start_line") or 1))
-            end = min(len(lines), min(int(args.get("end_line") or start + 119), start + 199))
+            start = max(1, start_val)
+            end = min(len(lines), min(end_val, start + 199))
             excerpt = "\n".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+            excerpt = _clip_tool_text(excerpt, _MAX_FENCED_INNER_CHARS)
             framed_excerpt = wrap_untrusted_code(excerpt, label=f"read_code:{rel}", file_path=rel)
             cited_locations.append({"file_path": rel, "line_start": start, "line_end": end})
             return (
@@ -852,14 +936,20 @@ async def ask_copilot(
             if not query:
                 return {"error": "query is required"}, "Empty search query"
             is_regex = bool(args.get("is_regex", False))
-            limit = max(1, min(40, int(args.get("max_results") or 20)))
+            try:
+                raw_limit = args.get("max_results")
+                if isinstance(raw_limit, bool):
+                    raise ValueError("max_results must be an integer")
+                limit = max(1, min(40, 20 if raw_limit is None else int(raw_limit)))
+            except (TypeError, ValueError):
+                return {"error": "max_results must be an integer"}, "Invalid max_results"
             try:
                 if is_regex:
-                    cleaned, _ = validate_custom_pattern(query)
+                    cleaned, _ = validate_custom_pattern(query, allow_ast_grep=False)
                     compiled = re.compile(cleaned)
                 else:
                     compiled = re.compile(re.escape(query))
-            except ValueError as exc:
+            except (ValueError, re.error) as exc:
                 return {"error": str(exc)}, f"Rejected search regex: {exc}"
 
             def _do_search() -> list[dict[str, Any]]:
@@ -893,7 +983,13 @@ async def ask_copilot(
             direction = str(args.get("direction") or "both")
             if direction not in {"incoming", "outgoing", "both"}:
                 direction = "both"
-            max_hops = max(1, min(6, int(args.get("max_hops") or 4)))
+            try:
+                raw_hops = args.get("max_hops")
+                if isinstance(raw_hops, bool):
+                    raise ValueError("max_hops must be an integer")
+                max_hops = max(1, min(6, 4 if raw_hops is None else int(raw_hops)))
+            except (TypeError, ValueError):
+                return {"error": "max_hops must be an integer"}, "Invalid max_hops"
 
             def _trace() -> dict[str, Any]:
                 graph = _ensure_supergraph()
@@ -915,13 +1011,22 @@ async def ask_copilot(
                     "error": "Sandbox execution is disabled for this request"
                 }, "Sandbox disabled"
             try:
+                raw_timeout = args.get("timeout")
+                if isinstance(raw_timeout, bool):
+                    raise ValueError("timeout must be numeric")
+                timeout_seconds = 20.0 if raw_timeout in (None, "") else float(raw_timeout)
+                if not math.isfinite(timeout_seconds):
+                    raise ValueError("timeout must be finite")
+            except (TypeError, ValueError):
+                return {"error": "timeout must be a finite number"}, "Invalid timeout"
+            try:
                 res = await replay_in_sandbox(
                     workspace_root,
                     task_id=task.id,
                     finding_id=finding_id or "copilot",
                     script_content=str(args.get("script_content") or ""),
                     script_language=str(args.get("script_language") or "python"),
-                    timeout_seconds=float(args.get("timeout") or 20.0),
+                    timeout_seconds=timeout_seconds,
                     sandbox_factory=sandbox_factory,
                 )
             except Exception as exc:
@@ -933,7 +1038,9 @@ async def ask_copilot(
                 val = framed_res.get(field)
                 if isinstance(val, str) and val.strip():
                     framed_res[field] = wrap_untrusted_code(
-                        val, label=f"sandbox_{field}", nonce=sb_nonce
+                        _clip_tool_text(val, _MAX_FENCED_INNER_CHARS // 2),
+                        label=f"sandbox_{field}",
+                        nonce=sb_nonce,
                     )
             return (
                 framed_res,
@@ -1019,7 +1126,7 @@ async def ask_copilot(
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": tool_name,
-                    "content": json.dumps(tool_out, ensure_ascii=False)[:8000],
+                    "content": _serialize_tool_output(tool_out, _MAX_TOOL_OUTPUT_CHARS),
                 }
             )
     else:

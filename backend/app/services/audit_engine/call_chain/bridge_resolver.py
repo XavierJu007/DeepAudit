@@ -33,6 +33,7 @@ from .models import (
     _EVENT_EMIT_RE,
     _EVENT_LISTEN_RE,
     _GO_IFACE_METHOD_RE,
+    _GO_RECV_RE,
     _GO_STRUCT_FIELD_RE,
     _JS_CALL_RE,
     _JS_THEN_RE,
@@ -390,11 +391,16 @@ class _BridgeResolverMixin:
             return []
         imported_files = {res for _, _, _, res in self.imports_by_file.get(file_path, ()) if res}
         src_ns = self._cs_namespaces.get(file_path) if lang_family == "csharp" else None
+        src_dir = posixpath.dirname(file_path)
         preferred = [
             cid
             for cid in candidates
             if self.symbols[cid].file_path == file_path
             or self.symbols[cid].file_path in imported_files
+            or (
+                self.symbols[cid].language == "go"
+                and posixpath.dirname(self.symbols[cid].file_path) == src_dir
+            )
             or (src_ns and self._cs_namespaces.get(self.symbols[cid].file_path) == src_ns)
         ]
         if preferred:
@@ -1224,20 +1230,29 @@ class _BridgeResolverMixin:
             clean_qual = qualifier.strip()
             inferred: list[str] = []
             field_name: str | None = None
+
+            def _owner_cids() -> list[str]:
+                if not caller.parent_name:
+                    return []
+                same_file = [
+                    cid
+                    for cid in self.classes_by_name.get(caller.parent_name, ())
+                    if self.symbols[cid].file_path == caller_file
+                ]
+                return same_file or self._resolve_type_ids(
+                    caller_file, caller.parent_name, caller.family
+                )
+
             # self.foo / this.foo
             if clean_qual.startswith(("self.", "this.")):
                 field_name = clean_qual.split(".", 1)[1].split(".", 1)[0]
-                if caller.parent_name:
-                    for cid in self.classes_by_name.get(caller.parent_name, ()):
-                        if self.symbols[cid].file_path == caller_file:
-                            inferred.extend(self._di_field_types.get((cid, field_name), ()))
+                for cid in _owner_cids():
+                    inferred.extend(self._di_field_types.get((cid, field_name), ()))
             # $this->foo / this->foo (PHP)
             elif clean_qual.startswith(("$this->", "this->")):
                 field_name = clean_qual.split("->", 1)[1].split("->", 1)[0]
-                if caller.parent_name:
-                    for cid in self.classes_by_name.get(caller.parent_name, ()):
-                        if self.symbols[cid].file_path == caller_file:
-                            inferred.extend(self._di_field_types.get((cid, field_name), ()))
+                for cid in _owner_cids():
+                    inferred.extend(self._di_field_types.get((cid, field_name), ()))
             elif "." not in clean_qual and "->" not in clean_qual:
                 var_name = (
                     clean_qual[1:]
@@ -1246,10 +1261,8 @@ class _BridgeResolverMixin:
                 )
                 field_name = var_name
                 inferred.extend(var_types.get((caller_id, var_name), ()))
-                if caller.parent_name:
-                    for cid in self.classes_by_name.get(caller.parent_name, ()):
-                        if self.symbols[cid].file_path == caller_file:
-                            inferred.extend(self._di_field_types.get((cid, var_name), ()))
+                for cid in _owner_cids():
+                    inferred.extend(self._di_field_types.get((cid, var_name), ()))
             elif "." in clean_qual:
                 # e.g. Go receiver field access (`h.svc`) or nested object field (`ctrl.service`).
                 parts = clean_qual.split(".", 1)
@@ -1257,6 +1270,9 @@ class _BridgeResolverMixin:
                 owner_types = list(var_types.get((caller_id, owner_var), ()))
                 if not owner_types and caller.parent_name:
                     owner_types = [caller.parent_name]
+                if not owner_types and caller.language == "go":
+                    if m := _GO_RECV_RE.search(caller.signature):
+                        owner_types = [m.group(1)]
                 for ot in owner_types:
                     for tid in self._resolve_type_ids(caller_file, ot, caller.family):
                         inferred.extend(self._di_field_types.get((tid, field_name), ()))
