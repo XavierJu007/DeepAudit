@@ -177,12 +177,12 @@ def _attr_blob(sym: Any, lines: Sequence[str]) -> tuple[str, int]:
     fln = ln0
     for i in range(min(ln0 - 2, len(lines) - 1), max(-1, ln0 - 16), -1):
         if (st := lines[i].strip()).startswith("[") and len(above) < 8:
-            above.append(lines[i])
+            above.append(lines[i][:2048])
             fln = i + 1
         elif st:
             break
-    for ln in lines[max(0, ln0 - 1) : min(len(lines), int(sym.line_end), fln + 10)]:
-        below.append(ln)
+    for ln in lines[max(0, ln0 - 1) : max(0, min(int(sym.line_end), fln + 10))]:
+        below.append(ln[:2048])
         if (st := ln.strip()) and not st.startswith("["):
             break
     decs = " ".join(str(d) for d in getattr(sym, "decorators", ()))
@@ -198,7 +198,7 @@ class _Ctx:
         self.dbsets: dict[str, dict[str, str]] = defaultdict(dict)
         self.mt: dict[tuple[bool, str], list[str]] = defaultdict(list)
         self.fields: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-        self.gmw: list[tuple[str, str, int]] = []
+        self.gmw: dict[tuple[str, str], int] = {}
         self.eps: dict[str, None] = {}
         self.meta_seen: dict[str, set[tuple[tuple[str, Any], ...]]] = defaultdict(set)
         self.guard_seen: set[tuple[str, str, int, str]] = set()
@@ -218,7 +218,7 @@ class _Ctx:
     ) -> bool:
         if s == d or s not in self.g.symbols or d not in self.g.symbols:
             return False
-        mw, kw = k == "middleware", {"confidence": c, "detail": dt}
+        mw, ln, kw = k == "middleware", max(1, ln), {"confidence": c, "detail": dt}
         if callable(fn := getattr(self.g, "add_bridge_edge", None)):
             return bool(fn(s, d, k, ln, upgrade_direct=u, record_middleware=mw, **kw))
         ok = False
@@ -233,12 +233,12 @@ class _Ctx:
     def guard(self, sid: str, kind: str, rel: str, ln: int, det: str) -> None:
         if (sym := self.g.symbols.get(sid)) is None:
             return
-        lno, d = int(ln or sym.line_start), det[:160]
+        lno, d = max(1, int(ln or sym.line_start)), det[:160]
         if (gk := (sid, kind, lno, d)) in self.guard_seen:
             return
         self.guard_seen.add(gk)
         if callable(fn := getattr(self.g, "add_bridge_guard", None)):
-            fn(sid, kind=kind, file_path=rel, line=ln, symbol=sym.qualified_name, detail=det)
+            fn(sid, kind=kind, file_path=rel, line=lno, symbol=sym.qualified_name, detail=det)
         elif (gm := self._gmap("_bridge_guards")) is not None:
             r = {"file_path": rel or sym.file_path, "line": lno, "symbol": sym.qualified_name}
             gm.setdefault(sid, []).append(r | {"kind": kind, "detail": d})
@@ -317,7 +317,7 @@ class _Ctx:
 def _extract_di_and_mw(ctx: _Ctx, rel: str, cleaned: str, nls: Sequence[int]) -> None:
     for m in _USE_MW_RE.finditer(cleaned):
         if mw_t := _strip_type(m.group(1)):
-            ctx.gmw.append((mw_t, rel, bisect_right(nls, m.start()) + 1))
+            ctx.gmw.setdefault((mw_t, rel), bisect_right(nls, m.start()) + 1)
     for m in _DI_REG_RE.finditer(cleaned):
         life, delim, ln = m.group(1), m.group(2), bisect_right(nls, m.start()) + 1
         raw_t, ca = _scan_args(cleaned, m.end() - 1, delim, ">" if delim == "<" else ")")
@@ -364,7 +364,7 @@ def _wire_body(ctx: _Ctx, caller: str, rel: str, chunk: str, bln: int, sv: _VarM
         b = {"entity": ent, "operation": op, "raw_sql": r, "parameterized": p}
         ctx.meta("ef_core_dispatch", a | b)
 
-    for m in _MT_CALL_RE.finditer(chunk):
+    for m in _MT_CALL_RE.finditer(chunk) if ctx.mt else ():
         recv, is_s = m.group(1), m.group(2) == "Send"
         rts = [_strip_type(t) for t in lv.get(recv, [])]
         if not (any(t in _MT_TYPES for t in rts) or (not rts and recv.lower() in _MT_NAMES)):
@@ -542,8 +542,8 @@ def apply_csharp_bridges(
             if cn.kind not in {"class", "struct", "interface"}:
                 continue
             cid, s0 = cn.symbol_id, max(0, cn.line_start - 1)
-            hdr = " ".join(clines[s0 : min(len(clines), cn.line_start + 3)]) + " " + cn.signature
-            btxt = "\n".join(clines[s0 : min(len(clines), cn.line_end)])
+            hdr = " ".join(clines[s0 : max(0, cn.line_start + 3)]) + " " + cn.signature
+            btxt = "\n".join(clines[s0 : max(0, cn.line_end)])
             if (ci := hdr.find(":")) >= 0:
                 bases = hdr[ci + 1 :].split("{", 1)[0].split(" where ", 1)[0]
                 for bt in _scan_args(f"({bases})", 0, "(", ")", min(len(bases) + 2, 256))[0]:
@@ -565,7 +565,7 @@ def apply_csharp_bridges(
                 cs = graph.symbols[ctor_id]
                 for pn, pt in (pmap := dict(_parse_params(cs.signature, True))).items():
                     ctx.rec_field(cid, pn, pt)
-                cb = "\n".join(clines[max(0, cs.line_start - 1) : min(len(clines), cs.line_end)])
+                cb = "\n".join(clines[max(0, cs.line_start - 1) : max(0, cs.line_end)])
                 for fn, rhs in _CTOR_RE.findall(cb):
                     if rhs in pmap:
                         ctx.rec_field(cid, fn, pmap[rhs])
@@ -573,7 +573,7 @@ def apply_csharp_bridges(
     for rel, syms, cleaned, clines, nls in cs_files:
         _apply_controllers(ctx, rel, syms, clines)
         _apply_minimal_api(ctx, rel, cleaned, nls)
-    for mw_t, mw_rel, mw_ln in ctx.gmw:
+    for (mw_t, mw_rel), mw_ln in ctx.gmw.items():
         if mw_tid := ctx.resolve_mw(mw_rel, mw_t):
             for ep_id in list(ctx.eps)[:40]:
                 ctx.edge(ep_id, mw_tid, "middleware", mw_ln, f"aspnet_middleware:{mw_t}", 0.84)
@@ -595,6 +595,6 @@ def apply_csharp_bridges(
             for pn, pt in _parse_params(sym.signature, True):
                 if ct := _strip_type(pt):
                     sv[pn] = [ct]
-            chunk = "\n".join(clines[max(0, sym.line_start - 1) : min(len(clines), sym.line_end)])
+            chunk = "\n".join(clines[max(0, sym.line_start - 1) : max(0, sym.line_end)])
             if chunk.strip():
                 _wire_body(ctx, sym.symbol_id, rel, chunk, sym.line_start, sv)

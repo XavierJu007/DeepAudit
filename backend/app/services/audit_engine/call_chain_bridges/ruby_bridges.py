@@ -427,7 +427,9 @@ def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
         cmeths: dict[str, tuple[str, str]] | None = None
         for mid in own.values() if cm_all else ():
             sym, seen, s_i = g.symbols[mid], set(), max(0, g.symbols[mid].line_start - 1)
-            for ln, line in enumerate(cbf.get(sym.file_path, ())[s_i : sym.line_end], s_i + 1):
+            for ln, line in enumerate(
+                cbf.get(sym.file_path, ())[s_i : max(s_i, sym.line_end)], s_i + 1
+            ):
                 for im in _ID_RE.finditer(line):
                     if (cal := im[1]) in cm_all and cal not in own and cal not in seen:
                         if cmeths is None:
@@ -461,7 +463,7 @@ def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
         if (csym := g.symbols[cid]).kind != "class":
             continue
         ch, cur = {cid: None}, na.get(cid, "")
-        while cur and cur not in ch:
+        while cur and cur not in ch and len(ch) < 64:
             ch[cur], cur = None, na.get(cur, "")
         chain = list(reversed(ch))
         keys = [k for a in chain for k in (*((c, True) for c in idx.concern_tree(a)), (a, False))]
@@ -542,13 +544,13 @@ def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
         meths = [s for s in syms if s.kind in {"method", "function"} and not s.is_declaration]
         for sym in meths:
             dst_iv = ivars[idx.owner_of.get(sym.symbol_id, sym.parent_name or "")]
-            for line in cd_l[max(0, sym.line_start - 1) : sym.line_end]:
+            for line in cd_l[(s_i := max(0, sym.line_start - 1)) : max(s_i, sym.line_end)]:
                 if "@" in line and "=" in line:
                     _scan_asn(line, dst_iv, True)
         for sym in meths:
             oc, s_i = idx.owner_of.get(sym.symbol_id), max(0, sym.line_start - 1)
             lt, seen = dict(ivars.get(oc or sym.parent_name or "", {})), set()
-            for ln, line in enumerate(cd_l[s_i : sym.line_end], s_i + 1):
+            for ln, line in enumerate(cd_l[s_i : max(s_i, sym.line_end)], s_i + 1):
                 if "." not in line:
                     continue
                 if "=" in line:

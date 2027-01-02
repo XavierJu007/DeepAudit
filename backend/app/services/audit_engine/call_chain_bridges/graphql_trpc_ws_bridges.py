@@ -87,11 +87,11 @@ _R = {
 
 def _edge(g: _G, s: str, d: str, k: _E, ln: int, det: str) -> None:
     if s != d:
-        g.add_bridge_edge(s, d, k, ln, detail=det, upgrade_direct=k == "async_task")
+        g.add_bridge_edge(s, d, k, max(1, ln), detail=det, upgrade_direct=k == "async_task")
 
 
 def _grd(g: _G, sid: str, k: str, rel: str, ln: int, det: str) -> None:
-    g.add_bridge_guard(sid, kind=k, file_path=rel, line=ln, detail=det)
+    g.add_bridge_guard(sid, kind=k, file_path=rel, line=max(1, ln), detail=det)
 
 
 def _lskip(t: str, i: int, lim: int) -> int:
@@ -536,8 +536,8 @@ def _wire_nextjs(g: _G, js_f: list[_Ctx]) -> None:
             if not re.search(r"\basync\b", sym.signature + "\n" + decl):
                 continue
             is_f = f_srv and sym.parent_name is None and bool(re.search(r"\bexport\b", decl))
-            hi = min(sym.line_end, sym.line_start + 3)
-            fst = next((b for b in cl[sym.line_start : hi] if b.strip()), "")
+            lo = max(0, sym.line_start)
+            fst = next((b for b in cl[lo : max(lo, min(sym.line_end, lo + 3))] if b.strip()), "")
             if is_f or _R["usrv"].match(fst):
                 sym.is_entrypoint, sid = True, str(sym.symbol_id)
                 (acts if is_f else inl)[c.rel][sym.name] = sid
