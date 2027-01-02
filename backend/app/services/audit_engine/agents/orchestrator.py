@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from app.services.code_stats import compute_code_stats
 from app.services.llm import LLMService
@@ -544,10 +544,7 @@ __all__ = [
 ]
 
 class TaskCompleteEvent(RuntimeEvent):
-    if TYPE_CHECKING:
-        event_type: Any = "task_complete"
-    else:
-        event_type: Literal["task_complete"] = "task_complete"
+    event_type: Literal["task_complete"] = "task_complete"
 
 
 class AuditOrchestrator(

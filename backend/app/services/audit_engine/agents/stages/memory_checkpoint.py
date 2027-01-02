@@ -304,14 +304,12 @@ class MemoryCheckpointMixin(_StageHostMixin):
         self.budget.account_interrupted_calls()
 
     async def _save_slice_state(self, slice_: AuditSlice) -> None:
-        if self.on_checkpoint is None:
-            return
+        assert self.on_checkpoint is not None
+        assert self._run_started is not None
         async with self.checkpoint_lock:
             value = slice_.model_dump()
-            elapsed = self._prior_duration_ms + (
-                round((_orch_attr("monotonic", monotonic)() - self._run_started) * 1000)
-                if self._run_started is not None
-                else 0
+            elapsed = self._prior_duration_ms + round(
+                (_orch_attr("monotonic", monotonic)() - self._run_started) * 1000
             )
             await self.on_checkpoint(
                 {

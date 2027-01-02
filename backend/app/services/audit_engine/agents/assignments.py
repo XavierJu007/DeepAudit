@@ -337,12 +337,7 @@ class _SandboxEvidence:
         raw_messages: Sequence[Mapping[str, Any]] = self.context.messages
         for message in raw_messages:
             if message.get("role") == "assistant":
-                raw_calls = message.get("tool_calls") or ()
-                if not isinstance(raw_calls, Sequence) or isinstance(raw_calls, (str, bytes)):
-                    continue
-                for call in raw_calls:
-                    if not isinstance(call, Mapping):
-                        continue
+                for call in message.get("tool_calls") or ():
                     fn = call.get("function") or {}
                     name = fn.get("name")
                     if name not in {"sandbox_exec", "sandbox_http"}:
