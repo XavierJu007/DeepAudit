@@ -39,3 +39,15 @@ it("expands and copies each full block independently of its 2,000-character prev
     expect(block.textContent).toBe(contents[index].slice(0, 2_000));
   }
 });
+
+it("does not crash or leak Object.prototype values for prototype-key event or artifact types", () => {
+  const { rows } = reduceTrace(emptyTrace(), [
+    { type: "artifact_submitted", payload: { artifact_type: "__proto__" } },
+    { type: "constructor", payload: {} },
+    { type: "toString", payload: {} },
+  ]);
+  const props = { agentId: "", agentName: "", onAgent: vi.fn(), onFinding: vi.fn() };
+  render(<ol>{rows.map((row, index) => <LogEntry key={index} {...props} row={row} />)}</ol>);
+  expect(screen.getAllByRole("listitem")).toHaveLength(3);
+  expect(screen.queryByText(/function Object|\[object Object\]/)).toBeNull();
+});

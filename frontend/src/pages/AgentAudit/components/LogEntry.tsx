@@ -64,9 +64,12 @@ export const LogEntry = memo(function LogEntry({ row, call, agentId, agentName, 
   const event = row.kind === "event" ? row : undefined;
   const thought = row.kind === "reasoning" ? row : undefined;
   const eventType = row.eventType === "artifact_submitted" && event?.artifactType ? event.artifactType : row.eventType;
-  const tag = call ? "TOOL" : thought ? (thought.channel === "thinking" ? "OUTPUT" : "THINK") : eventTags[eventType] ?? "INFO";
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const tag = call ? "TOOL" : thought ? (thought.channel === "thinking" ? "OUTPUT" : "THINK") : (hasOwn.call(eventTags, eventType) ? eventTags[eventType] : "INFO");
   const { icon: Icon, card } = LOG_TYPE_CONFIG[tag];
-  const label = traceLabels[eventType] ?? traceLabels[row.eventType] ?? formatTitle(eventType);
+  const label = (hasOwn.call(traceLabels, eventType) ? traceLabels[eventType] : undefined)
+    ?? (hasOwn.call(traceLabels, row.eventType) ? traceLabels[row.eventType] : undefined)
+    ?? formatTitle(eventType);
   const title = call ? formatTitle(call.name) || translate("common:toolCalls") : thought ? (tag === "THINK" ? translate("agent:reasoningTrace") : translate("agent:agentOutput"))
     : formatTitle(event?.text === "submit_artifact" ? "" : event?.text ?? "") || (tag === "VULN" && formatTitle(finding?.title ?? "")) || label;
   const timestamp = call?.started ?? row.timestamp;
