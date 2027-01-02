@@ -6,7 +6,7 @@ import ast
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ..iac_secrets import redact_secret_text
 
@@ -413,7 +413,7 @@ def _redact_literal_secret(line: str) -> str:
                 fb_m = _sr_attr("re", re).search(r"""(?:\|\||\?\?|\bor\b)\s*(["'][^"']+["'])""", key_arg)
                 if fb_m:
                     redacted = redacted.replace(fb_m.group(1), '"<redacted>"', 1)
-    return _sr_attr("redact_secret_text", redact_secret_text)(redacted)
+    return cast(str, _sr_attr("redact_secret_text", redact_secret_text)(redacted))
 
 def _emit(
     out: list[dict[str, Any]],

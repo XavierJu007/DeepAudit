@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
@@ -18,10 +18,14 @@ from ..blackboard import (
     SastSignal,
     canonical_cwe,
 )
+from ..blackboard.models import _CandidateFindingCore
 from ..prompt_defense import has_non_comment_code_evidence
 from ..runtime.tool_protocol import ToolExecutionResult
 from ._base import AuditTool, NonEmpty, ToolArgs
 from .blackboard import SignalTriage
+
+if TYPE_CHECKING:
+    from .registry import AuditToolContext
 
 
 class EntrypointReconciliation(ToolArgs):
@@ -91,7 +95,7 @@ class ArchitecturePlan(ToolArgs):
         return [] if value is None else value
 
 
-class FindingInput(CandidateFinding):
+class FindingInput(_CandidateFindingCore):
     model_config = ConfigDict(extra="forbid")
     finding_id: NonEmpty
     author_agent_id: str = Field("", description="Assigned from the calling agent.")
@@ -215,7 +219,7 @@ class VerifierSubmission(ToolArgs):
 
 Submission = ArchitectSubmission | HunterSubmission | CriticSubmission | VerifierSubmission
 
-_SCHEMAS = {
+_SCHEMAS: dict[str, type[Submission]] = {
     "architect": ArchitectSubmission,
     "hunter": HunterSubmission,
     "critic": CriticSubmission,
@@ -301,7 +305,7 @@ class SubmitArtifactTool(AuditTool[Submission]):
     description = "Submit a structured artifact for your role. Candidate evidence is checked against the cited source."
     read_only = False
 
-    def __init__(self, ctx):
+    def __init__(self, ctx: "AuditToolContext") -> None:
         super().__init__(ctx)
         self.args_model = _SCHEMAS[ctx.role]
 
@@ -569,7 +573,7 @@ class SubmitArtifactTool(AuditTool[Submission]):
         if self.ctx.in_scope_files is not None:
             # Scope provisional assignments before their first durable checkpoint.
             # Located entrypoints use path:line; route names may also be free text.
-            def includes_entry(entry):
+            def includes_entry(entry: str) -> bool:
                 location = re.match(r"^(.+?):\d+\b", entry)
                 return location is None or self.ctx.includes_file(location[1])
 
@@ -580,8 +584,8 @@ class SubmitArtifactTool(AuditTool[Submission]):
                 item.signal_ids = [key for key in item.signal_ids if key in snapshot["signals"]]
                 item.entry_points = [e for e in item.entry_points if includes_entry(e)]
             plan.slices = [s for s in plan.slices if s.target_files or s.signal_ids]
-        for item in plan.defense_primitives:
-            await self.board.add_defense_primitive(item)
+        for defense in plan.defense_primitives:
+            await self.board.add_defense_primitive(defense)
         await self.board.set_taint_spec(plan.taint_spec)
         for entry in plan.entry_points:
             await self.board.add_entry_point(entry)

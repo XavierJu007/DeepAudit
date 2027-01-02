@@ -108,7 +108,7 @@ def resolve_egress_policy(settings: RemoteEngineSettings) -> EgressPolicy:
     )
     if policy not in {"allow", "mask_metadata", "strict_block"}:
         return "mask_metadata"
-    return policy  # type: ignore[return-value]
+    return policy
 
 
 class RemoteHealthResponse(BaseModel):
@@ -243,6 +243,10 @@ class RemoteSSEEvent(BaseModel):
     timestamp: datetime | None = None
 
 
+def _default_usage() -> AuditUsage:
+    return AuditUsage(cost_usd=None)
+
+
 class RemoteAuditResultPayload(BaseModel):
     """Response payload for GET /v1/audits/{run_id}/result."""
 
@@ -259,7 +263,7 @@ class RemoteAuditResultPayload(BaseModel):
     findings: list[CandidateFinding] = Field(default_factory=list)
     agent_nodes: list[AgentTreeNodeRecord] = Field(default_factory=list)
     coverage: AuditCoverage | None = None
-    usage: AuditUsage = Field(default_factory=AuditUsage)
+    usage: AuditUsage = Field(default_factory=_default_usage)
     security_score: float | None = Field(default=None, ge=0, le=100)
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None

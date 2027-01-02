@@ -85,14 +85,12 @@ class SummaryInput(FunctionSummary):
     author_agent_id: str = Field("", description="Assigned from the calling agent.")
 
 
-class ReadBlackboardArgs(ToolArgs):
-    action: Literal["read_digest", "get_function_summary"]
+class _BlackboardCommonArgs(ToolArgs):
     max_chars: int = Field(4000, ge=0)
     relevant_files: list[str] | None = None
     symbol_key: NonEmpty | None = None
 
-    @model_validator(mode="after")
-    def check_payload(self) -> Self:
+    def _check_payload(self, action: str) -> Self:
         required = {
             "read_digest": (),
             "record_defense": ("defense_primitive",),
@@ -100,40 +98,68 @@ class ReadBlackboardArgs(ToolArgs):
             "record_function_summary": ("function_summary",),
             "get_function_summary": ("symbol_key",),
             "update_signal_triage": ("signal_id", "triage_status"),
-        }[self.action]
+        }[action]
         for key in required:
             if getattr(self, key) is None:
-                raise ValueError(f"{self.action} requires {key}")
+                raise ValueError(f"{action} requires {key}")
         optional = {
             "read_digest": ("relevant_files", "max_chars"),
             "update_signal_triage": ("linked_finding_id",),
-        }.get(self.action, ())
+        }.get(action, ())
         extras = self.model_fields_set.difference(("action", *required, *optional))
         if extras:
-            raise ValueError(f"Unexpected fields for {self.action}: {', '.join(sorted(extras))}")
+            raise ValueError(f"Unexpected fields for {action}: {', '.join(sorted(extras))}")
         return self
 
 
-class ArchitectBlackboardArgs(ReadBlackboardArgs):
-    action: Literal["read_digest", "get_function_summary", "record_defense", "record_taint_spec"]
+class _WritableBlackboardFields(_BlackboardCommonArgs):
     defense_primitive: DefensePrimitive | None = None
+
+
+class _ArchitectFields(_WritableBlackboardFields):
     taint_spec: CustomTaintSpec | None = None
 
 
-class HunterBlackboardArgs(ReadBlackboardArgs):
-    action: Literal["read_digest", "get_function_summary", "record_defense", "record_function_summary", "update_signal_triage"]
-    defense_primitive: DefensePrimitive | None = None
+class _HunterFields(_WritableBlackboardFields):
     function_summary: SummaryInput | None = None
     signal_id: NonEmpty | None = None
     triage_status: TriageStatus | None = None
     linked_finding_id: str | None = None
 
 
-class BlackboardArgs(ArchitectBlackboardArgs, HunterBlackboardArgs):
+class ReadBlackboardArgs(_BlackboardCommonArgs):
+    action: Literal["read_digest", "get_function_summary"]
+
+    @model_validator(mode="after")
+    def check_payload(self) -> Self:
+        return self._check_payload(self.action)
+
+
+class ArchitectBlackboardArgs(_ArchitectFields):
+    action: Literal["read_digest", "get_function_summary", "record_defense", "record_taint_spec"]
+
+    @model_validator(mode="after")
+    def check_payload(self) -> Self:
+        return self._check_payload(self.action)
+
+
+class HunterBlackboardArgs(_HunterFields):
+    action: Literal["read_digest", "get_function_summary", "record_defense", "record_function_summary", "update_signal_triage"]
+
+    @model_validator(mode="after")
+    def check_payload(self) -> Self:
+        return self._check_payload(self.action)
+
+
+class BlackboardArgs(_ArchitectFields, _HunterFields):
     action: Literal[
         "read_digest", "get_function_summary", "record_defense", "record_taint_spec",
         "record_function_summary", "update_signal_triage",
     ]
+
+    @model_validator(mode="after")
+    def check_payload(self) -> Self:
+        return self._check_payload(self.action)
 
 
 class BlackboardOpsTool(AuditTool[BlackboardArgs]):
@@ -150,14 +176,22 @@ class BlackboardOpsTool(AuditTool[BlackboardArgs]):
                 )
             )
         if args.action == "get_function_summary":
+            if args.symbol_key is None:
+                raise ValueError("get_function_summary requires symbol_key")
             return await self.output(await self.board.get_function_summary(args.symbol_key))
 
         async with self.write_lock:
             if args.action == "record_defense":
+                if args.defense_primitive is None:
+                    raise ValueError("record_defense requires defense_primitive")
                 await self.board.add_defense_primitive(args.defense_primitive)
             elif args.action == "record_taint_spec":
+                if args.taint_spec is None:
+                    raise ValueError("record_taint_spec requires taint_spec")
                 await self.board.set_taint_spec(args.taint_spec)
             elif args.action == "record_function_summary":
+                if args.function_summary is None:
+                    raise ValueError("record_function_summary requires function_summary")
                 summary = args.function_summary.model_copy(
                     update={"author_agent_id": self.ctx.agent_id}
                 )

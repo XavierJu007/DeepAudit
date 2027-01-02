@@ -543,11 +543,13 @@ def _parse_osv_ranges(raw_ranges: Any) -> tuple[list[AffectedRange], str]:
                 ranges.append(AffectedRange(introduced=introduced))
         elif "introduced" in item or "fixed" in item or "last_affected" in item:
             introduced = str(item.get("introduced") or "0").strip() or "0"
-            fixed = str(item["fixed"]).strip() if item.get("fixed") else None
-            last_aff = str(item["last_affected"]).strip() if item.get("last_affected") else None
-            ranges.append(AffectedRange(introduced=introduced, fixed=fixed, last_affected=last_aff))
-            if fixed and not fixed_version:
-                fixed_version = fixed
+            fixed_opt = str(item["fixed"]).strip() if item.get("fixed") else None
+            last_aff_opt = str(item["last_affected"]).strip() if item.get("last_affected") else None
+            ranges.append(
+                AffectedRange(introduced=introduced, fixed=fixed_opt, last_affected=last_aff_opt)
+            )
+            if fixed_opt and not fixed_version:
+                fixed_version = fixed_opt
     return ranges, fixed_version
 
 
@@ -564,9 +566,8 @@ def normalize_advisory_entry(
         return [], 1
 
     aliases = [str(a).strip() for a in (raw.get("aliases") or []) if str(a).strip()]
-    db_specific = (
-        raw.get("database_specific") if isinstance(raw.get("database_specific"), dict) else {}
-    )
+    raw_db_specific = raw.get("database_specific")
+    db_specific: dict[str, Any] = raw_db_specific if isinstance(raw_db_specific, dict) else {}
     severity = _normalize_severity(
         raw.get("severity") if isinstance(raw.get("severity"), str) else db_specific.get("severity")
     )

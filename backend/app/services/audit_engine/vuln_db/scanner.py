@@ -732,7 +732,8 @@ def _parse_pyproject_toml(text: str) -> list[tuple[str, str, str]]:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return deps
-    project = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+    raw_project = doc.get("project")
+    project: dict[str, Any] = raw_project if isinstance(raw_project, dict) else {}
     raw_specs: list[Any] = []
     if isinstance(project.get("dependencies"), list):
         raw_specs.extend(project["dependencies"])

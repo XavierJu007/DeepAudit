@@ -11,6 +11,7 @@ from ..runtime.events import TaskEventBus
 from ..runtime.tool_protocol import BaseAuditTool
 from ..sandbox import SandboxProtocol
 from ..sast import CustomRuleRunner
+from ._base import AuditTool
 from .blackboard import BlackboardOpsTool, QuerySignalsTool, ReadArtifactTool
 from .rules import RunCustomRuleTool, TaintQueryTool
 from .sandbox import SandboxExecTool, SandboxHttpTool
@@ -85,7 +86,11 @@ def build_tools_for_role(role: str, ctx: AuditToolContext) -> dict[str, BaseAudi
         raise ValueError(f"Unknown audit role: {role}")
     if role != ctx.role:
         raise ValueError("Requested role must match the agent's tool context")
-    classes = (*_BY_ROLE[role], SubmitArtifactTool, ReadArtifactTool)
+    classes: tuple[type[AuditTool[Any]], ...] = (
+        *_BY_ROLE[role],
+        SubmitArtifactTool,
+        ReadArtifactTool,
+    )
     if role in {"hunter", "critic"} and ctx.has_taint_index():
         classes += (TaintQueryTool,)
     return {cls.name: cls(ctx) for cls in classes}

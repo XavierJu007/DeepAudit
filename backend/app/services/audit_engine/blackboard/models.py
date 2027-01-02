@@ -96,14 +96,13 @@ class SastSignal(BaseModel):
     linked_finding_id: str | None = None
 
 
-class CandidateFinding(BaseModel):
+class _CandidateFindingCore(BaseModel):
     finding_id: str
     slice_id: str | None = None
     signal_id: str | None = None
     author_agent_id: str
     title: str
     vulnerability_type: str
-    issue_domain: IssueDomain = "security"
     domain_metrics: dict[str, Any] | None = None
     cwe_id: str | None = None
     severity: str
@@ -148,3 +147,7 @@ class CandidateFinding(BaseModel):
     blind_repro: dict[str, Any] | None = None
     ensemble_meta: dict[str, Any] | None = None
     fingerprint: str | None = None
+
+
+class CandidateFinding(_CandidateFindingCore):
+    issue_domain: IssueDomain = "security"

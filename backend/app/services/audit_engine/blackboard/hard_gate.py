@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cached_property
@@ -13,7 +14,7 @@ from pygments.lexers.special import TextLexer
 from pygments.token import Comment, String
 from pygments.util import ClassNotFound
 
-from ..intelligence.languages import LANGUAGE_BY_SUFFIX, SourceExtractor
+from ..intelligence.languages import LANGUAGE_BY_SUFFIX, SourceExtractor, SymbolRecord
 from .models import CandidateFinding
 
 _TOKEN = re.compile(r"[\w$]+|===|!==|==|!=|<=|>=|=>|->|::|&&|\|\||\.\.\.|[^\s]")
@@ -71,7 +72,7 @@ class _Source:
         lines = text.removesuffix("\n").split("\n") if text else []
         return cls(path, lines, lexer, _lex_lines(text, lexer))
 
-    def lex_snippet(self, snippet: str):
+    def lex_snippet(self, snippet: str) -> Iterator[list[list[_Lexeme]]]:
         yield _lex_lines(snippet, self.lexer)
         if self.path.suffix.lower() == ".vue":
             # Supply the missing context for a bare script statement or template attribute.
@@ -80,7 +81,7 @@ class _Source:
                 yield rows[1 : 2 + snippet.count("\n")]
 
     @cached_property
-    def symbols(self):
+    def symbols(self) -> list[SymbolRecord]:
         language = LANGUAGE_BY_SUFFIX.get(self.path.suffix.lower())
         if language is None:
             return []
@@ -364,12 +365,15 @@ class HardGateValidator:
                 if __package__ and "." in __package__
                 else "framework_truth"
             )
+            check_finding_against_truth: Callable[[Any, Any], list[Any]] | None
             try:
-                from ..framework_truth import check_finding_against_truth
+                from ..framework_truth import check_finding_against_truth as _check_truth
             except ModuleNotFoundError as exc:
                 if exc.name not in {expected_mod, "framework_truth"}:
                     raise
                 check_finding_against_truth = None
+            else:
+                check_finding_against_truth = _check_truth
             if check_finding_against_truth is not None:
                 for conflict in check_finding_against_truth(finding, self.framework_truth):
                     errors.append(

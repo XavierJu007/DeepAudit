@@ -312,10 +312,11 @@ def redact_secret_text(text: str) -> str:
 
             cleaned = pattern.sub(_sub_openai, cleaned)
         else:
-            cleaned = pattern.sub(
-                lambda m, pl=prefix_len: _redact_secret(m.group(1), pl),
-                cleaned,
-            )
+
+            def _sub_generic(m: re.Match[str], pl: int = prefix_len) -> str:
+                return _redact_secret(m.group(1), pl)
+
+            cleaned = pattern.sub(_sub_generic, cleaned)
 
     def _sub_entropy(m: re.Match[str]) -> str:
         raw_val = m.group(2)

@@ -135,7 +135,7 @@ def _empty_result(
         findings=[],
         agent_nodes=[],
         coverage=AuditCoverage(),
-        usage=AuditUsage(),
+        usage=AuditUsage(cost_usd=None),
         security_score=None,
         warnings=[],
         error=error,

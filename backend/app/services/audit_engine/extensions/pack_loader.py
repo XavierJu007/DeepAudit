@@ -468,6 +468,8 @@ def _load_pack_strict(raw_dir: str, *, fail_closed: bool = False) -> ExternalPac
         if not isinstance(spec, dict):
             raise ExternalPackError("Prompt override specification must be a mapping")
         rel_file = spec.get("file")
+        if not isinstance(rel_file, str):
+            raise ExternalPackError("Invalid path entry in external pack manifest")
         mode = spec.get("mode", "append")
         if mode not in _ALLOWED_PROMPT_MODES:
             raise ExternalPackError("Prompt override mode must be 'append' or 'replace'")
@@ -493,7 +495,11 @@ def _load_pack_strict(raw_dir: str, *, fail_closed: bool = False) -> ExternalPac
 
     loaded_rules: list[ExternalRuleFile] = []
     seen_rules: set[tuple[str, str]] = set()
-    for field_name, engine in (("semgrep_dirs", "semgrep"), ("ast_grep_dirs", "ast_grep")):
+    rule_specs: tuple[tuple[str, Literal["semgrep", "ast_grep"]], ...] = (
+        ("semgrep_dirs", "semgrep"),
+        ("ast_grep_dirs", "ast_grep"),
+    )
+    for field_name, engine in rule_specs:
         dirs = raw_rules.get(field_name)
         if dirs is None:
             dirs = []

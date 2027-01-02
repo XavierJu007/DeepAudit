@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import stat
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
@@ -35,7 +36,7 @@ class ArtifactStore:
         return {key: self.checkpoint_outputs[key] for key in handles if key in self.checkpoint_outputs}
 
     @contextmanager
-    def _directory_fd(self, *, create: bool = False):
+    def _directory_fd(self, *, create: bool = False) -> Iterator[int]:
         if create:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

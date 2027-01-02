@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Literal, get_args
 from urllib.parse import quote, urlparse
 
@@ -222,7 +224,12 @@ class RemoteEngineClient:
             self._shared_client = self._build_http_client()
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
@@ -231,7 +238,9 @@ class RemoteEngineClient:
             self._shared_client = None
 
     @asynccontextmanager
-    async def _http_client(self, *, read_timeout: float | None = 30.0):
+    async def _http_client(
+        self, *, read_timeout: float | None = 30.0
+    ) -> AsyncIterator[httpx.AsyncClient]:
         if self._shared_client is not None and read_timeout is not None:
             yield self._shared_client
             return

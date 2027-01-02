@@ -35,7 +35,12 @@ class TaintQueryTool(AuditTool[TaintQueryArgs]):
     args_model = TaintQueryArgs
 
     async def execute(self, args: TaintQueryArgs) -> ToolExecutionResult:
-        flows = await self.ctx.taint_backend.query_flows(
+        backend = self.ctx.taint_backend
+        if backend is None:
+            return ToolExecutionResult.failure(
+                "unavailable", "No taint backend is configured for this task."
+            )
+        flows = await backend.query_flows(
             self.ctx.sandbox,
             args.source_pattern,
             args.sink_pattern,
@@ -205,7 +210,8 @@ class RunCustomRuleTool(AuditTool[CustomRuleArgs]):
             if PurePosixPath(s.file_path).is_relative_to(path)
             and self.ctx.includes_file(s.file_path)
         )
-        ids, added = [], 0
+        ids: list[str] = []
+        added = 0
         if args.record_to_blackboard:
             ids, added = await self._record_matches(matches)
         nonce = generate_fence_nonce()

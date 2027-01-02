@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Iterator
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -205,7 +206,7 @@ def _is_const_expr(node: Node, lang: str) -> bool:
     return False
 
 
-def _walk(root: Node):
+def _walk(root: Node) -> Iterator[Node]:
     stack = [root]
     while stack:
         node = stack.pop()
@@ -514,11 +515,10 @@ def _scan_js_ts(
                 continue
             args = [c for c in args_node.named_children if c.type != "comment"]
             func_text = _node_text(func, src)
-            method_name = (
-                _node_text(func.child_by_field_name("property"), src)
-                if func.type == "member_expression" and func.child_by_field_name("property")
-                else ""
+            prop_node = (
+                func.child_by_field_name("property") if func.type == "member_expression" else None
             )
+            method_name = _node_text(prop_node, src) if prop_node else ""
 
             # SQL query / execute
             if func.type == "member_expression" and method_name in _SQL_METHODS_JS and args:
