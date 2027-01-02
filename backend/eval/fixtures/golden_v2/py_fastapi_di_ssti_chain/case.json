@@ -1,0 +1,14 @@
+{
+  "case_id": "py_fastapi_di_ssti_chain",
+  "kind": "true_positive",
+  "language": "python",
+  "framework": "fastapi",
+  "category": "ssti",
+  "expected_cwes": ["CWE-1336", "CWE-94", "CWE-79"],
+  "expected_rule_prefixes": ["ast-py-ssti-", "sem-jinja2-", "py-ssti-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 3,
+  "entrypoint_hint": "app/routes/campaigns.py:preview_campaign_banner",
+  "sink_hint": "app/renderers/jinja_engine.py:JinjaTemplateEngine.render_raw_template",
+  "description": "FastAPI route injects a service via Depends() and forwards user-supplied banner markup through a layout composer into unsandboxed Jinja2 Template rendering."
+}

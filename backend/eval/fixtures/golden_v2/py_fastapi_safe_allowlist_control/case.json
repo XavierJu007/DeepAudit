@@ -1,0 +1,14 @@
+{
+  "case_id": "py_fastapi_safe_allowlist_control",
+  "kind": "negative_control",
+  "language": "python",
+  "framework": "fastapi",
+  "category": "safe_allowlist_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "app/routes/notices.py:render_safe_notice",
+  "sink_hint": "app/services/notice_service.py:render_allowlisted_notice",
+  "description": "Hardened FastAPI service enforcing role and tenant authorization, strict JSON schema parsing, and allowlisted Jinja2 SandboxedEnvironment rendering with autoescape enabled."
+}

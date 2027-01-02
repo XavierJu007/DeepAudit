@@ -1,0 +1,14 @@
+{
+  "case_id": "py_celery_pickle_deser_chain",
+  "kind": "true_positive",
+  "language": "python",
+  "framework": "fastapi+celery",
+  "category": "deserialization",
+  "expected_cwes": ["CWE-502"],
+  "expected_rule_prefixes": ["ast-py-deser-", "sem-python-pickle", "v34-fw-celery-", "py-deser-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "app/routes/imports.py:enqueue_import_job",
+  "sink_hint": "app/workers/payload_codec.py:decode_legacy_snapshot",
+  "description": "FastAPI route dispatches untrusted import data to a Celery worker that deserializes snapshots via pickle.loads and parses manifests via unsafe yaml.load."
+}
