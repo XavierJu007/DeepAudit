@@ -130,6 +130,13 @@ select = [
     "B",   # flake8-bugbear
     "C4",  # flake8-comprehensions
     "UP",  # pyupgrade
+    "ASYNC230",  # blocking open() in async functions
+    "S103",      # overly permissive chmod
+    "S112",      # try-except-continue without logging
+    "S324",      # weak hash without usedforsecurity=False
+    "S607",      # partial executable path in subprocess
+    "PERF402",   # manual list copy
+    "PERF403",   # manual dict comprehension
 ]
 ignore = [
     "E501",  # allow long lines the formatter cannot split
@@ -140,6 +147,10 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Preserve literal unified-diff context lines containing spaces in test fixtures.
 "tests/test_v28_1_regression_fixes.py" = ["W293"]
+"backend/tests/test_v28_1_regression_fixes.py" = ["W293"]
+# Tests intentionally exercise sync I/O, chmods, hashes, and shell/git helpers.
+"tests/**" = ["ASYNC230", "S103", "S112", "S324", "S607", "PERF402", "PERF403"]
+"backend/tests/**" = ["ASYNC230", "S103", "S112", "S324", "S607", "PERF402", "PERF403"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -157,6 +168,9 @@ strict_equality = true
 warn_redundant_casts = true
 disallow_untyped_calls = true
 warn_unreachable = true
+disallow_any_generics = true
+disallow_untyped_decorators = true
+no_implicit_reexport = true
 exclude = [
     "migrations/",
     ".venv/",

@@ -40,7 +40,9 @@ def run_check(*args: str | Path, repo: Path = ROOT) -> subprocess.CompletedProce
 
 
 def git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    return subprocess.check_output([git_bin, *args], cwd=repo, text=True).strip()
 
 
 def write_file(repo: Path, name: str, content: str) -> Path:

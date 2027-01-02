@@ -803,6 +803,9 @@ class TestGitSSHValidationAndFiles:
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         monkeypatch.setattr(ssh_mod.sys, "platform", "win32")
+        monkeypatch.setattr(
+            ssh_mod.shutil, "which", lambda name: f"C:\\Windows\\System32\\{name}.exe"
+        )
         monkeypatch.setattr(ssh_mod.subprocess, "run", _fake_run)
         monkeypatch.setenv("USERNAME", "alice")
         ssh_mod.set_secure_file_permissions(str(f))

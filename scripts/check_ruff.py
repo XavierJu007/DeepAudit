@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -14,9 +15,12 @@ SOURCE_DIRS = ("backend/app", "backend/tests")
 
 
 def changed_files(base: str) -> list[str]:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise FileNotFoundError("git executable not found on PATH")
     output = subprocess.check_output(
         [
-            "git",
+            git_bin,
             "diff",
             "--name-only",
             "--diff-filter=ACMR",

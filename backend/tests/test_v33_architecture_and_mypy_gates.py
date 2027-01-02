@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,10 @@ _V33_W3_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
     (_APP / "mcp" / "tools.py", _APP / "mcp" / "tool_handlers"),
     (_AUDIT / "benchmark_lab.py", _AUDIT / "benchmark_lab_pkg"),
     (_AUDIT / "taint_flow_multilang.py", _AUDIT / "taint_multilang"),
-    (_AUDIT / "agents" / "stages" / "live_verify_stage.py", _AUDIT / "agents" / "stages" / "live_verify"),
+    (
+        _AUDIT / "agents" / "stages" / "live_verify_stage.py",
+        _AUDIT / "agents" / "stages" / "live_verify",
+    ),
     (_AUDIT / "ast_context.py", _AUDIT / "ast_context_pkg"),
     (_AUDIT / "framework_truth.py", _AUDIT / "framework_truth_pkg"),
     (_AUDIT / "route_matrix.py", _AUDIT / "route_matrix_pkg"),
@@ -31,7 +35,10 @@ _V33_W4_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
     (_SERVICES / "nornelle_whitebox.py", _SERVICES / "nornelle_whitebox_pkg"),
     (_APP / "cli" / "shadowlens_cli.py", _APP / "cli" / "commands"),
     (_AUDIT / "quality_analyzer.py", _AUDIT / "quality_pkg"),
-    (_AUDIT / "call_chain_bridges" / "cross_service_bridges.py", _AUDIT / "call_chain_bridges" / "cross_service_pkg"),
+    (
+        _AUDIT / "call_chain_bridges" / "cross_service_bridges.py",
+        _AUDIT / "call_chain_bridges" / "cross_service_pkg",
+    ),
     (_AUDIT / "interproc" / "ast_extractors.py", _AUDIT / "interproc" / "extractors"),
     (_AUDIT / "business_logic_analyzer.py", _AUDIT / "bizlogic_pkg"),
     (_AUDIT / "grounding.py", _AUDIT / "grounding_pkg"),
@@ -42,7 +49,10 @@ _V33_W9_DECOMPOSITIONS: tuple[tuple[Path, Path], ...] = (
     (_AUDIT / "live_authz" / "seed_extraction.py", _AUDIT / "live_authz" / "seed_pkg"),
     (_SERVICES / "scanner.py", _SERVICES / "scanner_pkg"),
     (_AUDIT / "recon_model.py", _AUDIT / "recon_pkg"),
-    (_AUDIT / "call_chain_bridges" / "node_php_bridges.py", _AUDIT / "call_chain_bridges" / "node_php_pkg"),
+    (
+        _AUDIT / "call_chain_bridges" / "node_php_bridges.py",
+        _AUDIT / "call_chain_bridges" / "node_php_pkg",
+    ),
     (_AUDIT / "sanitizer_bypass_prover.py", _AUDIT / "sanitizer_prover_pkg"),
     (_AUDIT / "agents" / "stages" / "critic_stage.py", _AUDIT / "agents" / "stages" / "critic"),
     (_SERVICES / "html_report" / "styles_and_scripts.py", _SERVICES / "html_report" / "assets_pkg"),
@@ -91,4 +101,16 @@ def test_v33_wave3_and_wave4_facades_and_subpackages_pass_mypy() -> None:
     assert proc.returncode == 0, (
         f"full-repo mypy failed on backend/app (exit {proc.returncode}):\n"
         f"{proc.stdout}\n{proc.stderr}"
+    )
+
+
+def test_v34_zero_type_ignore_in_backend_app() -> None:
+    pattern = re.compile(r"#\s*type:\s*ignore")
+    hits: list[str] = []
+    for py_path in sorted(_APP.rglob("*.py")):
+        for lineno, line in enumerate(py_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if pattern.search(line):
+                hits.append(f"{py_path.relative_to(_BACKEND_ROOT)}:{lineno}: {line.strip()}")
+    assert not hits, "Found disallowed '# type: ignore' comments in backend/app:\n" + "\n".join(
+        hits
     )
