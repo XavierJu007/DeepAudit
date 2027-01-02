@@ -21,9 +21,8 @@ from .. import (
     _HIGH_SEVERITIES,
     _evaluate_finding_confirmation,
     _LoopBoundSandboxProxy,
-    _orch_attr,
 )
-from . import _lv_attr
+from . import _lv_attr, _resolve_lv_attr
 from .helpers_and_transports import (
     _VERIFIER_BASE_ITERATIONS,
     _VERIFIER_EXTENSION_ITERATIONS,
@@ -52,9 +51,8 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
             if self._shared_live_app_attempted:
                 return self._shared_live_app
             self._shared_live_app_attempted = True
-            detect_fn = _orch_attr(
-                "detect_runnable_http_app",
-                _lv_attr("detect_runnable_http_app", detect_runnable_http_app),
+            detect_fn = _resolve_lv_attr(
+                "detect_runnable_http_app", detect_runnable_http_app
             )
             try:
                 spec = await asyncio.to_thread(detect_fn, self.root)
@@ -70,14 +68,12 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
             if spec is None:
                 self.repo_stats["shared_live_app"] = {"status": "not_detected"}
                 return None
-            proxy_cls = _orch_attr(
-                "_LoopBoundSandboxProxy",
-                _lv_attr("_LoopBoundSandboxProxy", _LoopBoundSandboxProxy),
+            proxy_cls = _resolve_lv_attr(
+                "_LoopBoundSandboxProxy", _LoopBoundSandboxProxy
             )
             proxy = proxy_cls(sandbox, asyncio.get_running_loop())
-            session_cls = _orch_attr(
-                "SharedVerifierAppSession",
-                _lv_attr("SharedVerifierAppSession", SharedVerifierAppSession),
+            session_cls = _resolve_lv_attr(
+                "SharedVerifierAppSession", SharedVerifierAppSession
             )
             session: SharedVerifierAppSession = session_cls(proxy, spec)
             ready = False
@@ -140,14 +136,8 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
                     if not languages and isinstance(self.repo_stats.get("languages"), dict):
                         langs_map = self.repo_stats["languages"]
                         languages = sorted(langs_map, key=lambda lang: (-langs_map[lang], lang))
-                    router_cls = _orch_attr(
-                        "SandboxImageRouter",
-                        _lv_attr("SandboxImageRouter", SandboxImageRouter),
-                    )
-                    sandbox_cls = _orch_attr(
-                        "PersistentSandbox",
-                        _lv_attr("PersistentSandbox", PersistentSandbox),
-                    )
+                    router_cls = _resolve_lv_attr("SandboxImageRouter", SandboxImageRouter)
+                    sandbox_cls = _resolve_lv_attr("PersistentSandbox", PersistentSandbox)
                     try:
                         selection = await asyncio.to_thread(
                             router_cls().route, languages, self.config.engine_mode
@@ -320,9 +310,8 @@ class SandboxAndGateMixin(_LiveVerifyHostMixin):
         high_critical_needs_review_count = 0
         raw_needs_review_penalty = 0
         review_deductions = {"critical": 15, "high": 10}
-        eval_confirmation = _orch_attr(
-            "_evaluate_finding_confirmation",
-            _lv_attr("_evaluate_finding_confirmation", _evaluate_finding_confirmation),
+        eval_confirmation = _resolve_lv_attr(
+            "_evaluate_finding_confirmation", _evaluate_finding_confirmation
         )
         for finding in findings:
             fid = str(finding.get("finding_id") or "")

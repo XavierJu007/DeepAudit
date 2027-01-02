@@ -18,8 +18,8 @@ from ....blind_reproducer import (
     run_blind_reproduction_for_finding,
     run_composite_chain_live_verification,
 )
-from .. import _HIGH_SEVERITIES, _orch_attr, _sanitize_ux_value
-from . import _lv_attr
+from .. import _HIGH_SEVERITIES, _sanitize_ux_value
+from . import _lv_attr, _resolve_lv_attr
 from .fuzz_and_topology import (
     run_coverage_fuzz_verification_for_finding,
     run_topology_verification_for_finding,
@@ -116,16 +116,12 @@ async def _execute_against_transport(
     sessions: Any = None,
     direct_pass_by_id: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
-    append_hints = _orch_attr(
-        "_append_repro_lesson_hints",
-        _lv_attr("_append_repro_lesson_hints", _append_repro_lesson_hints),
-    )
+    append_hints = _resolve_lv_attr("_append_repro_lesson_hints", _append_repro_lesson_hints)
     apply_repro = _lv_attr("apply_blind_repro_to_candidate", apply_blind_repro_to_candidate)
     build_direct = _lv_attr("build_direct_pass_repro_result", build_direct_pass_repro_result)
     repro_cls = _lv_attr("BlindReproResult", BlindReproResult)
-    run_repro = _orch_attr(
-        "run_blind_reproduction_for_finding",
-        _lv_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding),
+    run_repro = _resolve_lv_attr(
+        "run_blind_reproduction_for_finding", run_blind_reproduction_for_finding
     )
 
     effective_notes = append_hints(runtime_notes, prior_lessons)
@@ -508,9 +504,8 @@ async def _verify_composite_chains_live(
     current_findings = (await host.board.to_snapshot()).get("findings") or {}
     updated_chains: list[dict[str, Any]] = []
     verified_any = False
-    run_chain = _orch_attr(
-        "run_composite_chain_live_verification",
-        _lv_attr("run_composite_chain_live_verification", run_composite_chain_live_verification),
+    run_chain = _resolve_lv_attr(
+        "run_composite_chain_live_verification", run_composite_chain_live_verification
     )
     for attack_chain in chains:
         if (

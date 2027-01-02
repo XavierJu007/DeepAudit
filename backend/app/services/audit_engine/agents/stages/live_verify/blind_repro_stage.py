@@ -25,8 +25,8 @@ from ....route_matrix import extract_route_matrix
 from ....rule_distiller import distill_repro_failure_lessons, load_repro_lessons
 from ....runtime import ModelRole
 from ....sandbox import ManagedLiveStack, detect_stack_blueprint
-from .. import _SEVERITY_RANK, _extract_recon_routes, _orch_attr, _project_repro_lessons_path
-from . import _lv_attr
+from .. import _SEVERITY_RANK, _extract_recon_routes, _project_repro_lessons_path
+from . import _lv_attr, _resolve_lv_attr
 from .blind_repro_runners import (
     _execute_against_transport,
     _record_env_error_for_all,
@@ -82,12 +82,9 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
         if not raw_live:
             return
 
-        deserialize_cfg = _orch_attr(
+        deserialize_cfg = _resolve_lv_attr(
             "deserialize_live_verification_from_storage",
-            _lv_attr(
-                "deserialize_live_verification_from_storage",
-                deserialize_live_verification_from_storage,
-            ),
+            deserialize_live_verification_from_storage,
         )
         try:
             live_cfg = deserialize_cfg(raw_live)
@@ -104,13 +101,11 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
         if live_cfg.mode == "disabled":
             return
 
-        is_http_medium = _orch_attr(
-            "_is_http_reproducible_medium",
-            _lv_attr("_is_http_reproducible_medium", _is_http_reproducible_medium),
+        is_http_medium = _resolve_lv_attr(
+            "_is_http_reproducible_medium", _is_http_reproducible_medium
         )
-        is_login_first = _orch_attr(
-            "_is_login_first_candidate",
-            _lv_attr("_is_login_first_candidate", _is_login_first_candidate),
+        is_login_first = _resolve_lv_attr(
+            "_is_login_first_candidate", _is_login_first_candidate
         )
         classify_native = _lv_attr("_classify_native_verifier_kind", _classify_native_verifier_kind)
 
@@ -172,16 +167,14 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
             ModelRole.VERIFIER
         )
         self._repro_llm = repro_llm
-        resolve_fallback = _orch_attr(
-            "_resolve_fallback_repro_llm",
-            _lv_attr("_resolve_fallback_repro_llm", _resolve_fallback_repro_llm),
+        resolve_fallback = _resolve_lv_attr(
+            "_resolve_fallback_repro_llm", _resolve_fallback_repro_llm
         )
         fallback_repro_llm = resolve_fallback(
             self.config, getattr(self, "gateway", None), primary_llm=repro_llm
         )
-        resolve_lessons_path = _orch_attr(
-            "_project_repro_lessons_path",
-            _lv_attr("_project_repro_lessons_path", _project_repro_lessons_path),
+        resolve_lessons_path = _resolve_lv_attr(
+            "_project_repro_lessons_path", _project_repro_lessons_path
         )
         lessons_path = resolve_lessons_path(getattr(self.config, "project_id", None))
         load_lessons = _lv_attr("load_repro_lessons", load_repro_lessons)
@@ -198,24 +191,16 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                 self._refresh_live_confirmation_gate(list(refreshed_findings.values()))
 
         jar_cls = _lv_attr("MultiRoleSessionJar", MultiRoleSessionJar)
-        extract_routes_fn = _orch_attr(
-            "_extract_recon_routes",
-            _lv_attr("_extract_recon_routes", _extract_recon_routes),
+        extract_routes_fn = _resolve_lv_attr("_extract_recon_routes", _extract_recon_routes)
+        run_proto_probes = _resolve_lv_attr(
+            "_run_modern_protocol_live_probes", _run_modern_protocol_live_probes
         )
-        run_proto_probes = _orch_attr(
-            "_run_modern_protocol_live_probes",
-            _lv_attr("_run_modern_protocol_live_probes", _run_modern_protocol_live_probes),
-        )
-        provision_fn = _orch_attr(
-            "provision_multirole_sessions",
-            _lv_attr("provision_multirole_sessions", provision_multirole_sessions),
+        provision_fn = _resolve_lv_attr(
+            "provision_multirole_sessions", provision_multirole_sessions
         )
 
         if live_cfg.mode == "managed_stack":
-            detect_bp = _orch_attr(
-                "detect_stack_blueprint",
-                _lv_attr("detect_stack_blueprint", detect_stack_blueprint),
-            )
+            detect_bp = _resolve_lv_attr("detect_stack_blueprint", detect_stack_blueprint)
             framework_truth = getattr(self, "framework_truth", None)
             if framework_truth is not None:
                 blueprint = await asyncio.to_thread(
@@ -238,9 +223,7 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
             }
             if framework_truth is not None:
                 stack_kwargs["framework_truth"] = framework_truth
-            stack_cls = _orch_attr(
-                "ManagedLiveStack", _lv_attr("ManagedLiveStack", ManagedLiveStack)
-            )
+            stack_cls = _resolve_lv_attr("ManagedLiveStack", ManagedLiveStack)
             stack = stack_cls(blueprint, self.root, **stack_kwargs)
             try:
                 await stack.start()
@@ -250,9 +233,8 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                     getattr(self, "recon_model", None)
                 )
                 if raw_route_matrix is None:
-                    extract_matrix = _orch_attr(
-                        "extract_route_matrix",
-                        _lv_attr("extract_route_matrix", extract_route_matrix),
+                    extract_matrix = _resolve_lv_attr(
+                        "extract_route_matrix", extract_route_matrix
                     )
                     raw_route_matrix = await asyncio.to_thread(extract_matrix, self.root)
                     self._raw_route_matrix = raw_route_matrix
@@ -281,13 +263,11 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                     summary["sessions"] = sessions.to_public_dict()
                 direct_pass_by_id: dict[str, Mapping[str, Any]] = {}
                 if raw_route_matrix:
-                    probe_authz = _orch_attr(
-                        "probe_live_authz_matrix",
-                        _lv_attr("probe_live_authz_matrix", probe_live_authz_matrix),
+                    probe_authz = _resolve_lv_attr(
+                        "probe_live_authz_matrix", probe_live_authz_matrix
                     )
-                    index_direct = _orch_attr(
-                        "_index_direct_pass_evidence",
-                        _lv_attr("_index_direct_pass_evidence", _index_direct_pass_evidence),
+                    index_direct = _resolve_lv_attr(
+                        "_index_direct_pass_evidence", _index_direct_pass_evidence
                     )
                     try:
                         probe_report = await asyncio.to_thread(
@@ -365,9 +345,8 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                 finally:
                     await cleanup
         elif live_cfg.mode == "external_staging":
-            ext_cls = _orch_attr(
-                "ExternalStagingHttpTransport",
-                _lv_attr("ExternalStagingHttpTransport", ExternalStagingHttpTransport),
+            ext_cls = _resolve_lv_attr(
+                "ExternalStagingHttpTransport", ExternalStagingHttpTransport
             )
             try:
                 transport = ext_cls(
@@ -387,9 +366,8 @@ class BlindReproStageMixin(_LiveVerifyHostMixin):
                 sessions = jar_cls()
                 role_creds = getattr(live_cfg, "role_credentials", None)
                 if role_creds is not None:
-                    adapter_cls = _orch_attr(
-                        "_LoopBoundStackAdapter",
-                        _lv_attr("_LoopBoundStackAdapter", _LoopBoundStackAdapter),
+                    adapter_cls = _resolve_lv_attr(
+                        "_LoopBoundStackAdapter", _LoopBoundStackAdapter
                     )
                     adapter = adapter_cls(transport, asyncio.get_running_loop())
                     try:

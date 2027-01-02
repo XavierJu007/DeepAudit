@@ -19,8 +19,8 @@ from ....protocol_probes import (
     probe_mcp_sandbox_live,
     probe_websocket_live,
 )
-from .. import _extract_recon_routes, _orch_attr
-from . import _lv_attr
+from .. import _extract_recon_routes
+from . import _lv_attr, _resolve_lv_attr
 from .helpers_and_transports import _ManagedToHttpxTransport, _safe_url_port, _try_url_port
 
 
@@ -135,9 +135,9 @@ def _build_browser_finding_payload(
         elif isinstance(raw_route_matrix, list):
             routes_list = raw_route_matrix
         elif recon_model is not None:
-            routes_list = _orch_attr(
-                "_extract_recon_routes", _lv_attr("_extract_recon_routes", _extract_recon_routes)
-            )(recon_model)
+            routes_list = _resolve_lv_attr("_extract_recon_routes", _extract_recon_routes)(
+                recon_model
+            )
         endpoint = _match_route_matrix(cand_obj, routes_list, params, prefer_json)
         if endpoint is None:
             endpoint = _extract_endpoint_from_evidence(cand_obj, params, prefer_json)
@@ -197,10 +197,7 @@ async def _run_modern_protocol_live_probes(
                 gql_paths.append(rpath)
         if not gql_paths:
             gql_paths = ["/graphql"]
-        transport_cls = _orch_attr(
-            "_ManagedToHttpxTransport",
-            _lv_attr("_ManagedToHttpxTransport", _ManagedToHttpxTransport),
-        )
+        transport_cls = _resolve_lv_attr("_ManagedToHttpxTransport", _ManagedToHttpxTransport)
         hx_transport = (
             transport_cls(transport)
             if isinstance(transport, (ManagedStackHttpTransport, ExternalStagingHttpTransport))
