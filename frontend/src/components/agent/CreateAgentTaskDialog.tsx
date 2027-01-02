@@ -222,7 +222,7 @@ function Configuration({
     let active = true;
     if (project && prevProjectIdRef.current !== undefined && project.id !== prevProjectIdRef.current) {
       setFiles("");
-      setLiveMode("disabled");
+      setLiveMode(prev => (prev === "external_staging" ? "disabled" : prev));
       setStagingUrl("");
       setStagingUrlError("");
       setAllowPrivateStaging(false);
