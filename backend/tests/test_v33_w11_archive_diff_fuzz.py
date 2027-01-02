@@ -484,6 +484,55 @@ class TestArchiveSpecialEntriesAndGitStrippingFuzz:
         for p in strip_root.rglob("*"):
             assert all(part.casefold() != ".git" for part in p.relative_to(strip_root).parts)
 
+    def test_strip_untrusted_git_metadata_unlinks_symlink_to_directory_without_touching_target(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression for w11-sec-3 Bug #4: symlink-to-dir .git/.GIT must be unlinked safely."""
+        host_repo = tmp_path / "host_repo"
+        host_repo.mkdir()
+        subprocess.run(["git", "init"], cwd=host_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.test"], cwd=host_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=host_repo, check=True)
+        (host_repo / "secret.py").write_text("secret = True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=host_repo, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "host"], cwd=host_repo, check=True, capture_output=True
+        )
+        host_sha = workspace_loader.resolve_git_commit_sha(host_repo)
+        assert host_sha is not None
+
+        external_dir = tmp_path / "external_dir"
+        external_dir.mkdir()
+        (external_dir / "keep.txt").write_text("sentinel\n", encoding="utf-8")
+
+        ws = tmp_path / "untrusted_ws"
+        ws.mkdir()
+        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (ws / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        (ws / ".git").symlink_to(host_repo / ".git", target_is_directory=True)
+        (ws / "sub").mkdir()
+        (ws / "sub" / ".GIT").symlink_to(external_dir, target_is_directory=True)
+        (ws / "nested" / "deep").mkdir(parents=True)
+        (ws / "nested" / "deep" / ".GiT").symlink_to(host_repo / ".git", target_is_directory=True)
+
+        # Sanity-check pre-condition: before stripping, the symlink exposes host_repo's HEAD SHA.
+        assert workspace_loader.resolve_git_commit_sha(ws) == host_sha
+
+        workspace_loader._strip_untrusted_git_metadata(ws)
+
+        assert not os.path.lexists(ws / ".git")
+        assert not os.path.lexists(ws / "sub" / ".GIT")
+        assert not os.path.lexists(ws / "nested" / "deep" / ".GiT")
+        assert workspace_loader.resolve_git_commit_sha(ws) is None
+
+        # Symlink targets outside the workspace must remain completely untouched.
+        assert (host_repo / ".git").is_dir()
+        assert workspace_loader.resolve_git_commit_sha(host_repo) == host_sha
+        assert (external_dir / "keep.txt").read_text(encoding="utf-8") == "sentinel\n"
+        # Benign workspace files must survive.
+        assert (ws / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert (ws / ".gitignore").read_text(encoding="utf-8") == "*.pyc\n"
+
 
 # ---------------------------------------------------------------------------
 # 3. Compression Bombs, Quota Enforcement, Cancellation & File-vs-Dir Collisions
@@ -714,15 +763,21 @@ class TestUnifiedDiffSecurityAndFuzz:
             "src/app\x1f.py",
             "src/app\x7f.py",
             ".git",
+            ".GIT",
+            ".Git",
             ".git/config",
+            ".GIT/config",
             "sub/.git/config",
+            "sub/.Git/hooks/post-checkout",
             "pkg/sub/.git/hooks/post-checkout",
+            "pkg/sub/.gIt/HEAD",
             ".",
             "./",
             "./.",
         ]
 
         segs = ["app", "pkg", "src", "core"]
+        git_casings = [".git", ".GIT", ".Git", ".gIt", ".giT"]
         for _ in range(100):
             kind = rng.choice(["dotdot", "abs", "backslash", "drive", "ctrl", "git"])
             pref = "/".join(rng.choice(segs) for _ in range(rng.randint(0, 3)))
@@ -740,7 +795,8 @@ class TestUnifiedDiffSecurityAndFuzz:
                 ch = chr(rng.choice([0, 1, 2, 7, 8, 11, 12, 27, 31, 127]))
                 p = f"{pref}/bad{ch}name.py" if pref else f"bad{ch}name.py"
             else:
-                p = f"{pref}/.git/config" if pref else ".git/config"
+                gdir = rng.choice(git_casings)
+                p = f"{pref}/{gdir}/config" if pref else f"{gdir}/config"
             bad_paths.append(p)
 
         for bp in bad_paths:
@@ -1083,6 +1139,264 @@ class TestUnifiedDiffSecurityAndFuzz:
             assert ok is False, f"expected failure for mode={mode}"
             assert _snapshot_tree(ws) == before, f"partial mutation leaked for mode={mode}"
             assert outside.read_text(encoding="utf-8") == "KEEP\n"
+
+    def test_diff_rejects_case_variant_git_paths_while_allowing_gitignore_and_github(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression for w11-sec-3 Bug #1: .GIT / .Git path variants must be rejected everywhere."""
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / ".git").mkdir()
+        orig_cfg = "[core]\n\trepositoryformatversion = 0\n"
+        (ws / ".git" / "config").write_text(orig_cfg, encoding="utf-8")
+        (ws / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        (ws / ".github" / "workflows").mkdir(parents=True)
+        (ws / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+        before = _snapshot_tree(ws)
+
+        evil_patches = [
+            (
+                "--- a/.GIT/config\n"
+                "+++ b/.GIT/config\n"
+                "@@ -1,2 +1,2 @@\n"
+                " [core]\n"
+                "-\trepositoryformatversion = 0\n"
+                "+\tfsmonitor = evil\n"
+            ),
+            (
+                "diff --git a/.Git/config b/.Git/config\n"
+                "--- a/.Git/config\n"
+                "+++ b/.Git/config\n"
+                "@@ -1,2 +1,2 @@\n"
+                " [core]\n"
+                "-\trepositoryformatversion = 0\n"
+                "+\tfsmonitor = evil\n"
+            ),
+            ("--- /dev/null\n+++ b/sub/.Git/hooks/post-checkout\n@@ -0,0 +1,1 @@\n+#!/bin/sh\n"),
+            ("--- /dev/null\n+++ b/.gIt\n@@ -0,0 +1,1 @@\n+gitdir: /etc\n"),
+        ]
+        for patch in evil_patches:
+            with pytest.raises(ValueError, match="forbidden path"):
+                diff_engine._parse_unified_diff(patch)
+            with pytest.raises(ValueError, match="forbidden path"):
+                diff_engine.canonicalize_unified_diff_hunks(patch)
+            with pytest.raises(ValueError, match="forbidden path"):
+                diff_engine.build_unified_patch_bundle([("F-GIT-CASE", patch)])
+            ok, _ = diff_engine.apply_unified_patch_strict(ws, patch)
+            assert ok is False
+
+        assert (ws / ".git" / "config").read_text(encoding="utf-8") == orig_cfg
+        assert _snapshot_tree(ws) == before
+
+        # Non-.git dotfiles like `.gitignore` and `.github/...` must still patch cleanly.
+        benign_patch = (
+            "--- a/.gitignore\n"
+            "+++ b/.gitignore\n"
+            "@@ -1,1 +1,2 @@\n"
+            " *.pyc\n"
+            "+__pycache__/\n"
+            "--- a/.github/workflows/ci.yml\n"
+            "+++ b/.github/workflows/ci.yml\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-name: ci\n"
+            "+name: ci-hardened\n"
+        )
+        ok_benign, _ = diff_engine.apply_unified_patch_strict(ws, benign_patch)
+        assert ok_benign is True
+        assert (ws / ".gitignore").read_text(encoding="utf-8") == "*.pyc\n__pycache__/\n"
+        assert (ws / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        ) == "name: ci-hardened\n"
+
+    def test_diff_rejects_case_colliding_targets_and_rolls_back_on_os_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression for w11-sec-3 Bug #2: case-colliding targets & atomic OS-error rollback."""
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "ok.py").write_text("ok = 1\n", encoding="utf-8")
+        (ws / "foo").write_text("delete me\n", encoding="utf-8")
+        (ws / "a.py").write_text("v = 1\n", encoding="utf-8")
+        (ws / "pkg").mkdir()
+        (ws / "pkg" / "item.py").write_text("item = 1\n", encoding="utf-8")
+        (ws / "blocker").write_text("old file\n", encoding="utf-8")
+        before = _snapshot_tree(ws)
+
+        # (a) Modifying ok.py + creating `mod` + creating `MOD/child.py` (and reverse order).
+        case_file_dir_1 = (
+            _build_single_hunk_diff("ok.py", ["ok = 1"], ["ok = 2"])
+            + _build_single_hunk_diff("mod", [], ["file"], is_new=True)
+            + _build_single_hunk_diff("MOD/child.py", [], ["child"], is_new=True)
+        )
+        case_file_dir_2 = (
+            _build_single_hunk_diff("ok.py", ["ok = 1"], ["ok = 2"])
+            + _build_single_hunk_diff("MOD/child.py", [], ["child"], is_new=True)
+            + _build_single_hunk_diff("mod", [], ["file"], is_new=True)
+        )
+        case_existing_dir_vs_file = _build_single_hunk_diff(
+            "pkg/item.py", ["item = 1"], ["item = 2"]
+        ) + _build_single_hunk_diff("PKG", [], ["file"], is_new=True)
+        for patch in (case_file_dir_1, case_file_dir_2, case_existing_dir_vs_file):
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, patch)
+            assert ok is False
+            assert "collides" in msg.lower() or "already exists" in msg.lower()
+            assert _snapshot_tree(ws) == before
+
+        # (b) Modifying ok.py + deleting `foo` and `FOO`.
+        dup_delete_patch = (
+            _build_single_hunk_diff("ok.py", ["ok = 1"], ["ok = 2"])
+            + _build_single_hunk_diff("foo", ["delete me"], [], is_delete=True)
+            + _build_single_hunk_diff("FOO", ["delete me"], [], is_delete=True)
+        )
+        # (c) Modifying `a.py` and `A.PY`.
+        dup_modify_patch = _build_single_hunk_diff(
+            "a.py", ["v = 1"], ["v = 2"]
+        ) + _build_single_hunk_diff("a.py".upper(), ["v = 1"], ["v = 3"])
+        for patch in (dup_delete_patch, dup_modify_patch):
+            with pytest.raises(ValueError, match="Duplicate target"):
+                diff_engine._parse_unified_diff(patch)
+            with pytest.raises(ValueError, match="Duplicate target"):
+                diff_engine.canonicalize_unified_diff_hunks(patch)
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, patch)
+            assert ok is False and "duplicate target" in msg.lower()
+            assert _snapshot_tree(ws) == before
+
+        # (d) Atomic rollback on unexpected OSError mid-write (modify + delete + create nested + fail).
+        (ws / "ok.py").chmod(0o755)
+        (ws / "foo").chmod(0o640)
+        before_modes = _snapshot_tree(ws)
+        ok_mode_before = stat.S_IMODE((ws / "ok.py").lstat().st_mode)
+        foo_mode_before = stat.S_IMODE((ws / "foo").lstat().st_mode)
+
+        rollback_patch = (
+            _build_single_hunk_diff("ok.py", ["ok = 1"], ["ok = 99"])
+            + _build_single_hunk_diff("foo", ["delete me"], [], is_delete=True)
+            + _build_single_hunk_diff("fresh_dir/sub/created.py", [], ["new = 1"], is_new=True)
+            + _build_single_hunk_diff("a.py", ["v = 1"], ["v = 99"])
+        )
+        real_write_text = Path.write_text
+
+        def _fail_on_a_py(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+            if self.name == "a.py":
+                raise OSError("simulated disk full")
+            return real_write_text(self, data, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "write_text", _fail_on_a_py)
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, rollback_patch)
+        assert ok is False and "simulated disk full" in msg
+        assert _snapshot_tree(ws) == before_modes
+        assert stat.S_IMODE((ws / "ok.py").lstat().st_mode) == ok_mode_before
+        assert stat.S_IMODE((ws / "foo").lstat().st_mode) == foo_mode_before
+
+        # (e) Atomic rollback when delete-then-replace (`blocker` -> `BLOCKER/child.py`) fails later.
+        delete_replace_fail = (
+            _build_single_hunk_diff("blocker", ["old file"], [], is_delete=True)
+            + _build_single_hunk_diff("BLOCKER/child.py", [], ["child = 1"], is_new=True)
+            + _build_single_hunk_diff("a.py", ["v = 1"], ["v = 42"])
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "write_text", _fail_on_a_py)
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, delete_replace_fail)
+        assert ok is False and "simulated disk full" in msg
+        assert _snapshot_tree(ws) == before_modes
+        assert (ws / "blocker").is_file()
+
+        # (f) Atomic rollback when Path.mkdir or Path.unlink raises OSError after an earlier write.
+        real_mkdir = Path.mkdir
+
+        def _fail_mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self.name == "boom_dir":
+                raise OSError("simulated mkdir failure")
+            return real_mkdir(self, *args, **kwargs)
+
+        mkdir_fail_patch = _build_single_hunk_diff(
+            "ok.py", ["ok = 1"], ["ok = 77"]
+        ) + _build_single_hunk_diff("boom_dir/new.py", [], ["x = 1"], is_new=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "mkdir", _fail_mkdir)
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, mkdir_fail_patch)
+        assert ok is False and "simulated mkdir failure" in msg
+        assert _snapshot_tree(ws) == before_modes
+
+        real_unlink = Path.unlink
+
+        def _fail_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self.name == "foo":
+                raise OSError("simulated unlink failure")
+            return real_unlink(self, *args, **kwargs)
+
+        unlink_fail_patch = _build_single_hunk_diff(
+            "ok.py", ["ok = 1"], ["ok = 88"]
+        ) + _build_single_hunk_diff("foo", ["delete me"], [], is_delete=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _fail_unlink)
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, unlink_fail_patch)
+        assert ok is False and "simulated unlink failure" in msg
+        assert _snapshot_tree(ws) == before_modes
+
+        # (g) Valid delete-then-replace with case variant still succeeds cleanly.
+        valid_replace = _build_single_hunk_diff(
+            "blocker", ["old file"], [], is_delete=True
+        ) + _build_single_hunk_diff("BLOCKER/child.py", [], ["replaced = True"], is_new=True)
+        ok_rep, _ = diff_engine.apply_unified_patch_strict(ws, valid_replace)
+        assert ok_rep is True
+        assert (ws / "BLOCKER" / "child.py").read_text(encoding="utf-8") == "replaced = True\n"
+
+    def test_diff_rejects_nul_bytes_across_input_headers_and_hunk_bodies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression for w11-sec-3 Bug #3: NUL bytes must be rejected across all diff APIs."""
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+        before = _snapshot_tree(ws)
+
+        with pytest.raises(ValueError):
+            diff_engine._validate_patch_rel_path("a/app.py\t2026-01-01\x00", strip_prefix="a/")
+
+        nul_patches = [
+            # Exact repro from w11-sec-3: NUL byte in added hunk body line.
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 'a\x00b'\n",
+            # NUL byte in removed/context hunk line.
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 'a\x00b'\n+x = 2\n",
+            "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n x = \x001\n-x = 1\n+x = 2\n",
+            # NUL byte in hunk header section context.
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@ def f\x00():\n-x = 1\n+x = 2\n",
+            # NUL byte in diff metadata line.
+            "diff --git a/app.py b/app.py\nindex 111..222\x00 100644\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            # NUL byte in timestamp suffix after tab on header line.
+            "--- a/app.py\t2026-01-01\x00\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            # NUL byte in no-newline marker.
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n\\ No newline at end of file\x00\n",
+            # NUL byte inside markdown-fenced diff.
+            "```diff\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = '\x00'\n```",
+            # Pure NUL input.
+            "\x00",
+        ]
+        for patch in nul_patches:
+            with pytest.raises(ValueError, match="NUL"):
+                diff_engine._parse_unified_diff(patch)
+            with pytest.raises(ValueError, match="NUL"):
+                diff_engine.canonicalize_unified_diff_hunks(patch)
+            with pytest.raises(ValueError, match="NUL"):
+                diff_engine.build_unified_patch_bundle([("F-NUL", patch)])
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, patch)
+            assert ok is False and "nul" in msg.lower()
+
+        # Defense in depth: apply_unified_patch_strict itself rejects NUL before calling parser.
+        called = False
+
+        def _should_not_run(_text: str) -> list[Any]:
+            nonlocal called
+            called = True
+            return []
+
+        with monkeypatch.context() as mp:
+            mp.setattr(diff_engine, "_parse_unified_diff", _should_not_run)
+            ok, msg = diff_engine.apply_unified_patch_strict(ws, nul_patches[0])
+        assert ok is False and "nul" in msg.lower() and called is False
+        assert _snapshot_tree(ws) == before
 
 
 # ---------------------------------------------------------------------------

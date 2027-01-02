@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -49,6 +51,8 @@ class _FilePatch:
 
 
 def _validate_patch_rel_path(raw: str, *, strip_prefix: str | None) -> str | None:
+    if "\x00" in raw:
+        raise ValueError("Patch contains an invalid file path")
     cleaned = raw.split("\t", 1)[0].strip()
     if cleaned == "/dev/null":
         return None
@@ -59,7 +63,12 @@ def _validate_patch_rel_path(raw: str, *, strip_prefix: str | None) -> str | Non
     if not cleaned or cleaned.startswith("/") or _DRIVE_LETTER_RE.match(cleaned):
         raise ValueError("Patch contains a non-relative file path")
     posix = PurePosixPath(cleaned)
-    if posix.is_absolute() or ".." in posix.parts or ".git" in posix.parts or not posix.parts:
+    if (
+        posix.is_absolute()
+        or ".." in posix.parts
+        or any(part.casefold() == ".git" for part in posix.parts)
+        or not posix.parts
+    ):
         raise ValueError("Patch path escapes workspace root or targets forbidden path")
     return posix.as_posix()
 
@@ -67,6 +76,8 @@ def _validate_patch_rel_path(raw: str, *, strip_prefix: str | None) -> str | Non
 def _parse_unified_diff(patch_text: str) -> list[_FilePatch]:
     if not isinstance(patch_text, str) or not patch_text.strip():
         raise ValueError("Patch is empty")
+    if "\x00" in patch_text:
+        raise ValueError("Patch must not contain NUL bytes")
     if len(patch_text.encode("utf-8")) > MAX_PATCH_BYTES:
         raise ValueError("Patch exceeds maximum allowed size")
 
@@ -126,9 +137,10 @@ def _parse_unified_diff(patch_text: str) -> list[_FilePatch]:
 
         target = new_path if new_path is not None else old_path
         assert target is not None
-        if target in seen_targets:
+        target_key = target.casefold()
+        if target_key in seen_targets:
             raise ValueError("Duplicate target file entry in patch")
-        seen_targets.add(target)
+        seen_targets.add(target_key)
 
         hunks: list[_Hunk] = []
         while idx < total and raw_lines[idx].startswith("@@ "):
@@ -258,6 +270,10 @@ def _apply_hunks_to_lines(
     return result, trailing_nl
 
 
+def _rel_casefold_key(root_resolved: Path, path: Path) -> str:
+    return path.relative_to(root_resolved).as_posix().casefold()
+
+
 def apply_unified_patch_strict(workspace_dir: Path, patch_text: str) -> tuple[bool, str]:
     """Strictly parse and apply a unified diff inside workspace_dir without shell/git calls.
 
@@ -274,41 +290,52 @@ def apply_unified_patch_strict(workspace_dir: Path, patch_text: str) -> tuple[bo
     apply_hunks = _pvs_attr("_apply_hunks_to_lines", _apply_hunks_to_lines)
 
     try:
+        if isinstance(patch_text, str) and "\x00" in patch_text:
+            raise ValueError("Patch must not contain NUL bytes")
         file_patches = parse_diff(patch_text)
-        planned_writes: list[tuple[Path, str | None]] = []
-        planned_files: set[Path] = set()
-        planned_dirs: set[Path] = set()
-        planned_deletions: set[Path] = set()
+        planned_writes: list[tuple[Path, str | None, bytes | None, int | None]] = []
+        planned_files: set[str] = set()
+        planned_dirs: set[str] = set()
+        planned_deletions: set[str] = set()
 
         for fpatch in file_patches:
             target = safe_resolve(root_resolved, fpatch.target_path)
+            target_key = _rel_casefold_key(root_resolved, target)
+            ancestors: list[Path] = []
+            cur = target.parent
+            while cur != root_resolved and cur != cur.parent:
+                ancestors.append(cur)
+                cur = cur.parent
+            anc_keys = [_rel_casefold_key(root_resolved, anc) for anc in ancestors]
 
             if fpatch.old_path is None:
                 # Creating a new file: validate ancestor non-directory & intra-patch collisions.
-                ancestors: list[Path] = []
-                cur = target.parent
-                while cur != root_resolved:
-                    ancestors.append(cur)
-                    cur = cur.parent
-                for anc in reversed(ancestors):
-                    if anc in planned_files:
+                for anc, anc_key in reversed(list(zip(ancestors, anc_keys, strict=True))):
+                    if anc_key in planned_files:
                         raise ValueError("Patch parent path collides with a patched file")
-                    if anc.exists() and not anc.is_dir() and anc not in planned_deletions:
-                        raise ValueError("Patch parent path collides with an existing non-directory")
-                if target in planned_dirs:
+                    if anc.exists() and not anc.is_dir() and anc_key not in planned_deletions:
+                        raise ValueError(
+                            "Patch parent path collides with an existing non-directory"
+                        )
+                if target_key in planned_dirs:
                     raise ValueError("Patch target path collides with a required parent directory")
-                if target.exists() and target not in planned_deletions:
+                if target.exists() and target_key not in planned_deletions:
                     raise ValueError("Target file already exists for new-file patch")
                 new_lines, new_trailing_nl = apply_hunks([], False, fpatch.hunks)
                 content = "\n".join(new_lines) + ("\n" if (new_lines and new_trailing_nl) else "")
-                planned_dirs.update(ancestors)
-                planned_files.add(target)
-                planned_writes.append((target, content))
+                planned_dirs.update(anc_keys)
+                planned_files.add(target_key)
+                planned_writes.append((target, content, None, None))
                 continue
 
+            if any(anc_key in planned_files for anc_key in anc_keys):
+                raise ValueError("Patch parent path collides with a patched file")
+            if target_key in planned_dirs:
+                raise ValueError("Patch target path collides with a required parent directory")
             if not target.exists() or not target.is_file():
                 raise ValueError("Target file does not exist")
 
+            orig_mode = stat.S_IMODE(target.lstat().st_mode)
             raw_bytes = target.read_bytes()
             if b"\x00" in raw_bytes:
                 raise ValueError("Binary target files cannot be patched")
@@ -329,25 +356,57 @@ def apply_unified_patch_strict(workspace_dir: Path, patch_text: str) -> tuple[bo
             if fpatch.new_path is None:
                 if updated_lines:
                     raise ValueError("Delete-file patch did not remove full file content")
-                planned_deletions.add(target)
-                planned_writes.append((target, None))
+                planned_dirs.update(anc_keys)
+                planned_deletions.add(target_key)
+                planned_writes.append((target, None, raw_bytes, orig_mode))
             else:
-                if target in planned_dirs:
-                    raise ValueError("Patch target path collides with a required parent directory")
                 content = line_sep.join(updated_lines) + (
                     line_sep if (updated_lines and updated_trailing_nl) else ""
                 )
-                planned_files.add(target)
-                planned_writes.append((target, content))
-    except (UnicodeDecodeError, ValueError) as exc:
+                planned_dirs.update(anc_keys)
+                planned_files.add(target_key)
+                planned_writes.append((target, content, raw_bytes, orig_mode))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return False, redact_secrets(str(exc))[:240]
 
-    for target, planned_content in planned_writes:
-        if planned_content is None:
-            target.unlink()
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
+    undo_log: list[tuple[str, Path, bytes | None, int | None]] = []
+    try:
+        for target, planned_content, saved_bytes, saved_mode in planned_writes:
+            if planned_content is None:
+                target.unlink()
+                undo_log.append(("restore", target, saved_bytes, saved_mode))
+                continue
+
+            missing_dirs: list[Path] = []
+            cur = target.parent
+            while cur != root_resolved and cur != cur.parent and not cur.exists():
+                missing_dirs.append(cur)
+                cur = cur.parent
+            for missing_dir in reversed(missing_dirs):
+                missing_dir.mkdir()
+                undo_log.append(("rmdir", missing_dir, None, None))
+
+            if saved_bytes is None:
+                if not target.exists():
+                    undo_log.append(("unlink", target, None, None))
+            else:
+                undo_log.append(("restore", target, saved_bytes, saved_mode))
             target.write_text(planned_content, encoding="utf-8")
+    except OSError as exc:
+        for op, path, undo_bytes, undo_mode in reversed(undo_log):
+            try:
+                if op == "unlink":
+                    path.unlink(missing_ok=True)
+                elif op == "rmdir":
+                    path.rmdir()
+                elif op == "restore" and undo_bytes is not None:
+                    path.write_bytes(undo_bytes)
+                    if undo_mode is not None:
+                        os.chmod(path, undo_mode)
+            except OSError:
+                pass
+        return False, redact_secrets(f"Failed to apply patch: {exc}")[:240]
+
     return True, f"Applied patch to {len(planned_writes)} file(s)"
 
 
@@ -360,6 +419,8 @@ def canonicalize_unified_diff_hunks(patch_text: str) -> str:
     """
     if not isinstance(patch_text, str) or not patch_text.strip():
         raise ValueError("Patch is empty")
+    if "\x00" in patch_text:
+        raise ValueError("Patch must not contain NUL bytes")
     text = patch_text
     fence_match = _CANON_DIFF_FENCE_RE.match(text)
     if fence_match:
@@ -430,18 +491,17 @@ def canonicalize_unified_diff_hunks(patch_text: str) -> str:
             raise ValueError("File renames are not supported in patches")
         target = new_path if new_path is not None else old_path
         assert target is not None
-        if target in seen_targets:
+        target_key = target.casefold()
+        if target_key in seen_targets:
             raise ValueError("Duplicate target file entry in patch")
-        seen_targets.add(target)
+        seen_targets.add(target_key)
 
         out_lines.append(old_header)
         out_lines.append(new_header)
 
         hunk_count = 0
         cumulative_delta = 0
-        while idx < total and (
-            raw_lines[idx].startswith("@@ ") or raw_lines[idx].strip() == "@@"
-        ):
+        while idx < total and (raw_lines[idx].startswith("@@ ") or raw_lines[idx].strip() == "@@"):
             header_line = raw_lines[idx]
             hmatch = _HUNK_HEADER_RE.match(header_line)
             if hmatch:

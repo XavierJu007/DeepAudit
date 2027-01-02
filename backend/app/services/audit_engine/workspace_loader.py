@@ -104,7 +104,12 @@ def _strip_untrusted_git_metadata(destination: str | Path) -> None:
         kept_dirs: list[str] = []
         for dname in dirnames:
             if dname.casefold() == ".git":
-                shutil.rmtree(current / dname, ignore_errors=True)
+                target = current / dname
+                if target.is_symlink():
+                    with suppress(OSError):
+                        target.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(target, ignore_errors=True)
             else:
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
