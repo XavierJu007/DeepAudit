@@ -29,14 +29,22 @@ from app.services.html_report_generator import (
 from app.services.sarif_export import export_task_sarif
 
 _UTF8_BOM = b"\xef\xbb\xbf"
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _DETERMINISTIC_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 
 
 def _neutralize_csv_cell(value: Any) -> str:
     """Redact secrets and neutralize spreadsheet formula injection."""
     text = safe_redact(value)
-    if text and text[0] in _FORMULA_PREFIXES:
+    if not text:
+        return text
+    if text[0] in _FORMULA_PREFIXES:
+        return f"'{text}"
+    idx = 0
+    n = len(text)
+    while idx < n and (text[idx].isspace() or ord(text[idx]) < 32 or ord(text[idx]) == 127):
+        idx += 1
+    if idx < n and text[idx] in _FORMULA_PREFIXES:
         return f"'{text}"
     return text
 

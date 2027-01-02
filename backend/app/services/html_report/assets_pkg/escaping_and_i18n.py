@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import html
 import json
+import math
+from collections.abc import Mapping
 from typing import Any
 
 from app.services.audit_engine.audit_domain import (
@@ -58,9 +60,24 @@ def safe_redact(value: Any) -> str:
     return _resolve_asset_attr("redact_secrets", redact_secrets)(text)
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def safe_json_for_script(data: Any) -> str:
     """Serialize JSON safely for inline <script type='application/json'> embedding."""
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(
+        _sanitize_json_value(data),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
     return (
         raw.replace("</", "<\\/")
         .replace("<", "\\u003c")

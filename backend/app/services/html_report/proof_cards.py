@@ -193,7 +193,12 @@ def _extract_native_proof(raw: Mapping[str, Any], key: str) -> dict[str, Any]:
             ][:16]
             if isinstance(timings, Sequence) and not isinstance(timings, (str, bytes))
             else [],
-            "timed_out_at": raw_tc.get("timed_out_at"),
+            "timed_out_at": (
+                raw_tc["timed_out_at"]
+                if isinstance(raw_tc.get("timed_out_at"), int)
+                and not isinstance(raw_tc.get("timed_out_at"), bool)
+                else None
+            ),
             "growth_ratio": (
                 float(raw_tc["growth_ratio"])
                 if isinstance(raw_tc.get("growth_ratio"), int | float)

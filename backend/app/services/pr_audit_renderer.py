@@ -38,7 +38,8 @@ _PATCH_BADGES: dict[str, str] = {
     "patch_failed": "❌ patch_failed",
     "patch_apply_error": "⚠️ patch_apply_error",
 }
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 _MAX_CURL_EXCERPT_CHARS = 600
 _MAX_DIFF_CHARS = 4000
 _MAX_ANNOTATION_TITLE_CHARS = 255
@@ -51,12 +52,13 @@ def _redact(value: Any) -> str:
     return redact_secrets(str(value))
 
 
-def _escape_md_cell(value: Any) -> str:
-    return _redact(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-
-
 def _escape_summary(value: Any) -> str:
-    return html.escape(_redact(value).replace("\r", " ").replace("\n", " "), quote=False)
+    cleaned = _CONTROL_CHAR_RE.sub(" ", _redact(value))
+    return html.escape(cleaned, quote=False).replace("`", "&#96;")
+
+
+def _escape_md_cell(value: Any) -> str:
+    return _escape_summary(value).replace("|", "\\|")
 
 
 def _markdown_fence(content: str) -> str:
@@ -116,12 +118,12 @@ def _safe_rel_path(raw_path: Any) -> str:
     cleaned = raw_path.strip().replace("\\", "/")
     if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         return ""
-    if cleaned.startswith("/") or _WINDOWS_DRIVE_RE.match(cleaned):
+    if cleaned.startswith("/") or _URI_SCHEME_RE.match(cleaned):
         return ""
     if ".." in cleaned.split("/"):
         return ""
     rel = normalize_rel_path(cleaned)
-    if not rel or rel.startswith("..") or ".." in rel.split("/"):
+    if not rel or rel.startswith("..") or ".." in rel.split("/") or _URI_SCHEME_RE.match(rel):
         return ""
     return rel
 
@@ -314,7 +316,7 @@ def _normalize_finding(
     severity = normalize_severity(get_field(finding, "severity"))
     raw_file = get_field(finding, "file_path")
     safe_path = _safe_rel_path(raw_file)
-    display_path = _redact(safe_path or normalize_rel_path(raw_file) or "")
+    display_path = _redact(safe_path)
     line_start = _positive_int(get_field(finding, "line_start")) or _positive_int(
         get_field(finding, "line_number")
     )
@@ -511,12 +513,12 @@ def render_pr_markdown(
         f"- **Evaluated Findings**: `{gate['evaluated_count']}` (suppressed: `{gate['suppressed_count']}`)",
     ]
     if base_ref or head_ref:
-        safe_base = _redact(base_ref).strip() if base_ref else "n/a"
-        safe_head = _redact(head_ref).strip() if head_ref else "n/a"
+        safe_base = _escape_summary(base_ref).strip() if base_ref else "n/a"
+        safe_head = _escape_summary(head_ref).strip() if head_ref else "n/a"
         lines.append(f"- **Refs**: `{safe_base}` → `{safe_head}`")
     if patch_counts:
         badge_summary = ", ".join(
-            f"`{_format_patch_badge(status)}`: `{count}`"
+            f"`{_escape_summary(_format_patch_badge(status))}`: `{count}`"
             for status, count in sorted(patch_counts.items())
         )
         lines.append(f"- **Patch Verification**: {badge_summary}")
@@ -558,7 +560,11 @@ def render_pr_markdown(
             if item["proof_badges"]
             else "—"
         )
-        patch_cell = f"`{_format_patch_badge(item['patch_status'])}`" if item["patch_status"] else "—"
+        patch_cell = (
+            f"`{_escape_md_cell(_format_patch_badge(item['patch_status']))}`"
+            if item["patch_status"]
+            else "—"
+        )
         lines.append(
             f"| {_escape_md_cell(item['severity'].upper())} "
             f"| {_escape_md_cell(item['rule'])} "
@@ -586,10 +592,12 @@ def render_pr_markdown(
             f"#### {_escape_summary(' '.join(heading_parts))}",
         ]
         if item["proof_badges"]:
-            rendered_badges = ", ".join(f"`{_escape_md_cell(b)}`" for b in item["proof_badges"])
+            rendered_badges = ", ".join(f"`{_escape_summary(b)}`" for b in item["proof_badges"])
             block_lines.extend(["", f"- **Verification Proofs**: {rendered_badges}"])
         if item["patch_excerpt"]:
-            block_lines.extend(["", f"- **Verification Note**: {item['patch_excerpt']}"])
+            block_lines.extend(
+                ["", f"- **Verification Note**: {_escape_summary(item['patch_excerpt'])}"]
+            )
         if item["patch_diff"]:
             fence = _markdown_fence(item["patch_diff"])
             summary_label = (

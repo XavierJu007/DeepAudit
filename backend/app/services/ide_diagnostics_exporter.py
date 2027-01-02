@@ -20,7 +20,7 @@ from app.utils.redaction import redact_secrets
 LSP_SCHEMA = "shadowlens.lsp_diagnostics.v1"
 VSCODE_MATCHER_SCHEMA = "shadowlens.vscode_matcher.v1"
 
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -70,10 +70,12 @@ def _safe_rel_path(raw: Any) -> str:
         return ""
     if text.startswith("/workspace/"):
         text = text[len("/workspace/") :]
-    if text.startswith("/") or _WINDOWS_DRIVE_RE.match(text):
+    if text.startswith("/") or _URI_SCHEME_RE.match(text):
         return ""
     norm = normalize_rel_path(text)
     if not norm or norm == ".." or norm.startswith("../") or "/../" in norm:
+        return ""
+    if _URI_SCHEME_RE.match(norm):
         return ""
     return norm
 
@@ -136,9 +138,12 @@ def _extract_code(item: Any) -> str:
         or get_field(item, "issue_type")
         or get_field(item, "category")
     )
-    slug = _NON_SLUG_RE.sub("-", str(raw_rule or "").strip().lower()).strip("-")
+    rule_text = str(raw_rule or "").strip()
+    if rule_text.lower().startswith("shadowlens/"):
+        rule_text = rule_text[len("shadowlens/") :]
+    slug = _NON_SLUG_RE.sub("-", rule_text.lower()).strip("-")
     if slug:
-        return f"shadowlens/{slug}" if not str(raw_rule or "").startswith("shadowlens/") else str(raw_rule).strip()
+        return f"shadowlens/{slug}"
     return "shadowlens/security-finding"
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
@@ -21,7 +22,7 @@ _SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 _SARIF_VERSION = "2.1.0"
 _INFORMATION_URI = "https://github.com/XavierJu007/DeepAudit"
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def _safe_sarif_rel_path(raw: Any) -> str:
@@ -32,10 +33,12 @@ def _safe_sarif_rel_path(raw: Any) -> str:
         return ""
     if text.startswith("/workspace/"):
         text = text[len("/workspace/") :]
-    if text.startswith("/") or _WINDOWS_DRIVE_RE.match(text):
+    if text.startswith("/") or _URI_SCHEME_RE.match(text):
         return ""
     norm = normalize_rel_path(text)
     if not norm or norm == ".." or norm.startswith("../") or "/../" in norm:
+        return ""
+    if _URI_SCHEME_RE.match(norm):
         return ""
     return norm
 
@@ -296,6 +299,8 @@ def _redact_mapping(
 def _redact_tree(value: Any, *, parent_key: str | None = None) -> Any:
     if isinstance(value, str):
         return redact_secrets(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, Mapping):
         return _redact_mapping(value, parent_key=parent_key)
     if isinstance(value, list | tuple):

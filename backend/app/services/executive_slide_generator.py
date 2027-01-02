@@ -201,7 +201,7 @@ def _build_hotspot_slide_html(
         aria_label=heading,
     )
     metric_line = " · ".join(
-        f"{k}: {safe_redact(v)}"
+        f"{safe_redact(k)}: {safe_redact(v)}"
         for k, v in hotspot_metrics.items()
         if isinstance(v, (int, float, str))
     )[:140]
@@ -402,6 +402,7 @@ def generate_executive_slides(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{HTML_REPORT_CSP}">
 <title>{_esc(labels["title"])} · {_esc(project_name)}</title>
 <style>
 :root {{

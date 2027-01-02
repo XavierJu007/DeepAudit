@@ -211,7 +211,7 @@ def generate_interactive_html_report(
             aria_label=hs_heading,
         )
         summary_bits = [
-            f"{k}={_hr_attr('safe_redact', safe_redact)(v)}"
+            f"{_hr_attr('safe_redact', safe_redact)(k)}={_hr_attr('safe_redact', safe_redact)(v)}"
             for k, v in hotspot_metrics.items()
             if isinstance(v, (int, float, str))
         ][:5]

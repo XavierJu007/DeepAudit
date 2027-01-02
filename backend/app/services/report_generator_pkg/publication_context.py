@@ -256,7 +256,7 @@ def build_agent_publication_context(
         "commit_label": commit_label,
         "engine_label": engine_label,
         "generated_at": generated_at,
-        "report_id": f"AGENT-{redact_fn(str(task.get('id', ''))[:8])}",
+        "report_id": _css_safe(f"AGENT-{redact_fn(str(task.get('id') or ''))[:8]}"),
         "provenance_items": prov_items(task, t),
         "cover_kpis": cover_kpis,
         "emblem_svg": markup_cls(emblem_svg_fn(44)),

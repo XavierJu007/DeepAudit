@@ -182,14 +182,15 @@ class ReportGenerator:
 
         locale_cls = _rg_attr("ReportLocale", ReportLocale)
         dt_cls = _rg_attr("datetime", datetime)
+        redact = _rg_attr("redact_secrets", redact_secrets)
         t = locale_cls(locale)
         audit_domain = result.get("audit_domain")
         subtitle_parts = [
             t("即时分析", "Instant Analysis"),
-            f"{t('语言', 'Language')}: {language.capitalize()}",
+            f"{t('语言', 'Language')}: {redact(str(language)).capitalize()}",
         ]
         if audit_domain:
-            subtitle_parts.append(f"{t('维度', 'Domain')}: {audit_domain}")
+            subtitle_parts.append(f"{t('维度', 'Domain')}: {redact(str(audit_domain))}")
         context = {
             "t": t,
             "title": t("代码审计报告", "Code Audit Report"),
@@ -224,14 +225,17 @@ class ReportGenerator:
         score = task.get("quality_score", 0)
         locale_cls = _rg_attr("ReportLocale", ReportLocale)
         dt_cls = _rg_attr("datetime", datetime)
+        redact = _rg_attr("redact_secrets", redact_secrets)
         t = locale_cls(locale)
-        project = project or t("项目", "Project")
+        project = redact(str(project)) if project else t("项目", "Project")
+        branch = redact(str(task.get("branch_name", "default")))
+        task_id_short = redact(str(task.get("id") or ""))[:8]
         context = {
             "t": t,
             "title": t("项目代码审计报告", "Project Code Audit Report"),
-            "subtitle": f"{t('项目', 'Project')}: {project} | {t('分支', 'Branch')}: {task.get('branch_name', 'default')}",
+            "subtitle": f"{t('项目', 'Project')}: {project} | {t('分支', 'Branch')}: {branch}",
             "generated_at": dt_cls.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "report_id": f"TASK-{task.get('id', '')[:8]}",
+            "report_id": f"TASK-{task_id_short}",
             "provenance_items": cls._provenance_items(task, t),
             "score": score,
             "stats": [

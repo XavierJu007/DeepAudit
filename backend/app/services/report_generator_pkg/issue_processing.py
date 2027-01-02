@@ -85,10 +85,14 @@ def process_issues(
         # 转义标题和文件路径
         title = item.get("title", "")
         item["title"] = esc(redact(str(title))) if title is not None else None
-        item["file_path"] = esc(item.get("file_path"))
+        file_path = item.get("file_path")
+        item["file_path"] = esc(redact(str(file_path))) if file_path is not None else None
 
         # v2 扩展字段（可选，向后兼容）
-        item["critic_verdict"] = esc(item.get("critic_verdict"))
+        critic_verdict = item.get("critic_verdict")
+        item["critic_verdict"] = (
+            esc(redact(str(critic_verdict))) if critic_verdict is not None else None
+        )
         critic_reasoning = item.get("critic_reasoning")
         item["critic_reasoning"] = (
             esc(redact(str(critic_reasoning))) if critic_reasoning is not None else None
@@ -116,13 +120,20 @@ def process_issues(
                 if isinstance(step, dict):
                     explanation = step.get("explanation", "")
                     step_code = step.get("code_snippet")
+                    step_val = step.get("step", "")
+                    role_val = step.get("role", "propagator")
+                    step_fp = step.get("file_path", "")
+                    step_line = step.get("line_start", "")
+                    step_sym = step.get("symbol")
                     escaped_chain.append(
                         {
-                            "step": esc(step.get("step", "")),
-                            "role": esc(step.get("role", "propagator")),
-                            "file_path": esc(step.get("file_path", "")),
-                            "line_start": esc(step.get("line_start", "")),
-                            "symbol": esc(step.get("symbol")),
+                            "step": esc(redact(str(step_val))) if step_val is not None else None,
+                            "role": esc(redact(str(role_val))) if role_val is not None else None,
+                            "file_path": esc(redact(str(step_fp))) if step_fp is not None else None,
+                            "line_start": (
+                                esc(redact(str(step_line))) if step_line is not None else None
+                            ),
+                            "symbol": esc(redact(str(step_sym))) if step_sym is not None else None,
                             "explanation": (
                                 esc(redact(str(explanation))) if explanation is not None else None
                             ),
