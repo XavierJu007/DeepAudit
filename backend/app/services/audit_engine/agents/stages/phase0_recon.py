@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from docker.errors import DockerException
+from docker.errors import DockerException  # type: ignore[import-untyped]
 
 from app.services.code_stats import compute_code_stats
 from app.services.llm.prompt_cache import build_stable_shared_prefix
@@ -65,9 +65,17 @@ from . import (
     _orch_attr,
     _sanitize_ux_value,
 )
+from .contracts import _StageHostMixin
 
 
-def _build_index(root, database, *, exclude_patterns, target_files, cancel_check):
+def _build_index(
+    root: Path,
+    database: Path,
+    *,
+    exclude_patterns: Any,
+    target_files: Any,
+    cancel_check: Any,
+) -> Any:
     # Build and close on the writer thread. The event loop opens its own SQLite connection.
     code_index_cls = _orch_attr("CodeIndex", CodeIndex)
     with code_index_cls(root, database) as writer:
@@ -75,7 +83,13 @@ def _build_index(root, database, *, exclude_patterns, target_files, cancel_check
         return writer.build(exclude_patterns=exclude_patterns, target_files=target_files)
 
 
-def _open_incremental_index(root, *, exclude_patterns, target_files, cancel_check):
+def _open_incremental_index(
+    root: Path,
+    *,
+    exclude_patterns: Any,
+    target_files: Any,
+    cancel_check: Any,
+) -> tuple[Any, Path, dict[str, Any] | None]:
     code_index_cls = _orch_attr("CodeIndex", CodeIndex)
     with code_index_cls.open_incremental(
         root,
@@ -99,10 +113,10 @@ def _open_incremental_index(root, *, exclude_patterns, target_files, cancel_chec
         return writer.get_repo_map(), writer.db_path, cache_info
 
 
-class Phase0ReconMixin:
+class Phase0ReconMixin(_StageHostMixin):
     """Phase 0 baseline indexing, DAG analyzers, taint ingestion, Architect, and slicing."""
 
-    async def _baseline(self, stack: AsyncExitStack, scratch: Path):
+    async def _baseline(self, stack: AsyncExitStack, scratch: Path) -> None:
         self._resources = stack
         database = scratch / "index.sqlite"
         code_index_cls = _orch_attr("CodeIndex", CodeIndex)
@@ -295,7 +309,7 @@ class Phase0ReconMixin:
 
         # Resolve orchestrator-level overrides so monkeypatches take effect inside run_phase0_dag.
         route_fn = _orch_attr("extract_route_matrix", extract_route_matrix)
-        stats_fn = _orch_attr("compute_code_stats", compute_code_stats)
+        stats_fn: Any = _orch_attr("compute_code_stats", compute_code_stats)
         code_stats_missing = False
         if stats_fn is compute_code_stats:
             try:
@@ -303,7 +317,6 @@ class Phase0ReconMixin:
             except ModuleNotFoundError as exc:
                 if exc.name not in {"app.services.code_stats", "app.services", "app"}:
                     raise
-                _live_code_stats = None
                 code_stats_missing = True
             else:
                 stats_fn = _live_code_stats
@@ -381,7 +394,7 @@ class Phase0ReconMixin:
         ) and self.recon_model is None:
             recon_fn = _orch_attr("build_recon_model", build_recon_model)
 
-            def _run_recon(index):
+            def _run_recon(index: CodeIndex) -> Any:
                 return recon_fn(
                     self.root,
                     exclude_patterns=self.config.exclude_patterns,
@@ -554,6 +567,7 @@ class Phase0ReconMixin:
                 self.recon_model["server_only_storage_facts"] = list(server_only_facts)
 
         # 2. Business logic hypotheses (reuse Phase-0 DAG or recon_model output when available).
+        bl_anomalies: list[Any]
         if phase0_result is not None:
             bl_anomalies = list(phase0_result.business_logic_anomalies or ())
         elif isinstance(self.recon_model, dict) and "business_logic_anomalies" in self.recon_model:
@@ -1052,7 +1066,7 @@ class Phase0ReconMixin:
             ][:8]
             sem = asyncio.Semaphore(max(1, min(self.config.max_concurrency, 4)))
 
-            async def _run_summary(idx: int, rec):
+            async def _run_summary(idx: int, rec: Any) -> None:
                 if self.budget_limited or self.cancel.is_set():
                     return
                 async with sem:
@@ -1087,7 +1101,7 @@ class Phase0ReconMixin:
                 continue
             await self.board.put_function_summary(rec.to_blackboard_summary())
 
-    async def _summarize_ambiguous_symbol(self, idx: int, rec) -> dict | None:
+    async def _summarize_ambiguous_symbol(self, idx: int, rec: Any) -> dict[str, Any] | None:
         if self.call_supergraph is None:
             return None
         lines = self.call_supergraph._read_lines(rec.file_path)
@@ -1141,7 +1155,7 @@ class Phase0ReconMixin:
         except (ValueError, RuntimeError):
             return None
 
-    async def _baseline_scans(self, languages):
+    async def _baseline_scans(self, languages: list[str]) -> None:
         external_rules = self.external_pack.external_rules()
         sast_runner = (
             _orch_attr("BaselineSastRunner", BaselineSastRunner)(self.sandbox, external_rules=external_rules)
@@ -1166,7 +1180,7 @@ class Phase0ReconMixin:
         if self.taint_ready:
             await self._ingest_taint(await self.taint_backend.run_taint_analysis(self.sandbox))
 
-    async def _prepare_taint(self, languages):
+    async def _prepare_taint(self, languages: list[str]) -> None:
         if self._taint_engine_skipped():
             return
         self.taint_backend = _orch_attr("create_taint_backend", create_taint_backend)(self.config.engine_mode)
@@ -1176,7 +1190,7 @@ class Phase0ReconMixin:
             for warning in [*build.warnings, *build.errors]:
                 await self._warn(warning)
 
-    async def _ingest_taint(self, result: TaintBackendResult, *, custom=False):
+    async def _ingest_taint(self, result: TaintBackendResult, *, custom: bool = False) -> None:
         for warning in [*result.warnings, *result.errors]:
             await self._warn(warning)
         paths = defaultdict(set)
@@ -1191,7 +1205,7 @@ class Phase0ReconMixin:
             if len(flow.steps) >= 2 and len(flow_files) >= 2:
                 chain_id = f"taint-{flow.backend}-{flow.rule_id}-{flow.sink_file}:{flow.sink_line}"
                 if chain_id not in existing_chain_ids:
-                    hops = [
+                    hops: list[dict[str, Any]] = [
                         {
                             "symbol_id": f"{s['file_path']}:{s['line']}:{s['symbol']}",
                             "symbol": s["symbol"],
@@ -1242,7 +1256,7 @@ class Phase0ReconMixin:
                 signal = signal.model_copy(update={"message": "\n".join(lines)})
             await self.board.add_signal(signal)
 
-    async def _architect(self):
+    async def _architect(self) -> None:
         snapshot = await self.board.to_snapshot()
         if self.architect_completed and snapshot["slices"]:
             await self._restore_resume_slices(snapshot)
@@ -1346,8 +1360,8 @@ class Phase0ReconMixin:
         self.architect_completed = not self.budget_limited and not self.cancel.is_set()
         await self._save_orchestrator_checkpoint("phase", "architect_complete")
 
-    async def _plan_slices(self, snapshot: dict) -> None:
-        merged_call_chains = list(self.call_chains or ())
+    async def _plan_slices(self, snapshot: dict[str, Any]) -> None:
+        merged_call_chains: list[Any] = list(self.call_chains or ())
         for idx, seed in enumerate(getattr(self, "_interproc_seeds", ()) or ()):
             if not isinstance(seed, Mapping):
                 continue

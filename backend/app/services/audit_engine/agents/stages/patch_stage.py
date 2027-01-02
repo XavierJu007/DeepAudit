@@ -56,6 +56,7 @@ from . import (
     _orch_attr,
     _project_repro_lessons_path,
 )
+from .contracts import _StageHostMixin
 
 _SCRIPT_RED_BLUE_TIERS = frozenset({"tier_a_live_verified", "tier_a_poc", "tier_b_script"})
 
@@ -114,7 +115,7 @@ def _format_counter_evidence(items: list[dict]) -> list[str]:
     return formatted
 
 
-class PatchStageMixin:
+class PatchStageMixin(_StageHostMixin):
     """Finding post-processing, patch verification, and repro lesson distillation."""
 
     async def _postprocess_findings(self) -> None:
@@ -500,9 +501,10 @@ class PatchStageMixin:
             and live_cfg is not None
             and live_cfg.mode == "managed_stack"
         )
-        if not can_run_managed_stack:
+        if not can_run_managed_stack or live_cfg is None:
             await self._run_script_red_blue_patch_verification(raw_findings, cur_audit_domain)
             return
+        active_live_cfg = live_cfg
 
         eligible_dicts = [
             raw
@@ -533,13 +535,13 @@ class PatchStageMixin:
                 else getattr(self, "_default_llm", None)
             )
         )
-        clamped_cfg = live_cfg.model_copy(
+        clamped_cfg = active_live_cfg.model_copy(
             update={
-                "max_steps_per_finding": min(int(live_cfg.max_steps_per_finding), 6),
+                "max_steps_per_finding": min(int(active_live_cfg.max_steps_per_finding), 6),
                 "enable_enrichment_retry": False,
             }
         )
-        role_creds = getattr(live_cfg, "role_credentials", None)
+        role_creds = getattr(active_live_cfg, "role_credentials", None)
 
         def _poc_runner_factory(finding_dict: Mapping[str, Any]) -> Callable[..., bool]:
             raw_fid = str(finding_dict.get("finding_id") or finding_dict.get("id") or "unknown")
@@ -562,7 +564,7 @@ class PatchStageMixin:
                     task_suffix = fid_slug if phase == "after" else f"{fid_slug}-{phase}"
                     stack_kwargs: dict[str, Any] = {
                         "task_id": f"{self.config.task_id}-pv-{task_suffix}",
-                        "allow_dependency_cache": live_cfg.allow_dependency_cache,
+                        "allow_dependency_cache": active_live_cfg.allow_dependency_cache,
                     }
                     if framework_truth is not None:
                         stack_kwargs["framework_truth"] = framework_truth

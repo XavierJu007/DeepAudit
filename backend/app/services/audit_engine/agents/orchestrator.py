@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from app.services.code_stats import compute_code_stats
 from app.services.llm import LLMService
@@ -140,6 +140,7 @@ from ..runtime import (
     RuntimeEvent,
     TaskEventBus,
 )
+from ..runtime.events import EventType
 from ..runtime.gateway import is_context_poisoning_error, is_recoverable_error
 from ..runtime.loop import blackboard_arguments
 from ..runtime.tool_protocol import BaseAuditTool, ToolExecutionResult
@@ -543,7 +544,10 @@ __all__ = [
 ]
 
 class TaskCompleteEvent(RuntimeEvent):
-    event_type: Literal["task_complete"] = "task_complete"
+    if TYPE_CHECKING:
+        event_type: Any = "task_complete"
+    else:
+        event_type: Literal["task_complete"] = "task_complete"
 
 
 class AuditOrchestrator(
@@ -595,8 +599,9 @@ class AuditOrchestrator(
         self.architect_completed = False
         role_overrides = _build_role_overrides(llm_service, config.role_routing)
         self._secondary_critic_llm = getattr(config, "secondary_critic_llm", None)
-        if isinstance(getattr(config, "role_overrides", None), dict):
-            for key, svc in config.role_overrides.items():
+        raw_role_overrides = getattr(config, "role_overrides", None)
+        if isinstance(raw_role_overrides, dict):
+            for key, svc in raw_role_overrides.items():
                 role_key = key if isinstance(key, ModelRole) else ModelRole(str(key))
                 role_overrides[role_key] = svc
         elif getattr(config, "role_models", None):
@@ -679,11 +684,11 @@ class AuditOrchestrator(
         self.started = False
         self._run_started: float | None = None
         self._prior_duration_ms = 0
-        self.coverage_ledger = None
+        self.coverage_ledger: Any = None
         self.call_supergraph: CallSupergraph | None = None
         self._diff_scope: DiffScope | None = None
         self.call_chains: list[TracedCallChain] = []
-        self.compositional_summaries: dict[str, object] = {}
+        self.compositional_summaries: dict[str, Any] = {}
         self._hybrid_joern_flows_by_slice: dict[str, list[dict[str, Any]]] = {}
         self._hybrid_joern_flows: list[dict[str, Any]] = []
         self.tool_memo = ToolResultMemo()
@@ -723,30 +728,30 @@ class AuditOrchestrator(
             "name": self.config.prompt_template_name,
         }
 
-    async def _event(self, kind, message, **payload):
+    async def _event(self, kind: str, message: str, **payload: Any) -> None:
         await self.bus.publish(
             RuntimeEvent(
                 task_id=self.config.task_id,
                 agent_id=self.root_node.agent_id,
                 agent_role="orchestrator",
                 phase=self.phase,
-                event_type=kind,
+                event_type=cast(EventType, kind),
                 message=message,
                 payload=payload,
             )
         )
 
-    async def _warn(self, text):
+    async def _warn(self, text: str) -> None:
         self.warnings.append(text)
         await self._event("warning", text)
 
-    def _mark_superseded(self, slices: list[dict]) -> None:
+    def _mark_superseded(self, slices: list[dict[str, Any]]) -> None:
         if not any(node.status in _FAILED_ATTEMPTS for node in self.nodes.values()):
             return
         completed_slices = {
             s["slice_id"]: s["assigned_agent_id"] for s in slices if s["status"] == "completed"
         }
-        reviewed = {"critic": set(), "verifier": set()}
+        reviewed: dict[str, set[str]] = {"critic": set(), "verifier": set()}
         # A later failed re-verification of an inconclusive result is still outstanding.
         for node in reversed(self.nodes.values()):
             if node.role in reviewed and node.status == "completed":
@@ -808,7 +813,8 @@ class AuditOrchestrator(
                 if not isinstance(event, dict):
                     continue
                 action = str(event.get("action") or "").strip().upper()
-                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                raw_payload = event.get("payload")
+                payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
                 if action == "PAUSE":
                     self._paused = True
                     await self._event("note_recorded", "Audit paused by operator", action="PAUSE")
@@ -850,7 +856,7 @@ class AuditOrchestrator(
                 return
             await asyncio.sleep(self._pause_poll_interval)
 
-    async def _phases(self, stack, scratch):
+    async def _phases(self, stack: AsyncExitStack, scratch: Path) -> None:
         if not self.cancel.is_set():
             for warning in self.external_pack.warnings:
                 if warning not in self.warnings:
@@ -917,7 +923,7 @@ class AuditOrchestrator(
             else "completed"
         )
 
-    async def _drive(self, stack, scratch):
+    async def _drive(self, stack: AsyncExitStack, scratch: Path) -> None:
         if self.cancel.is_set():
             self.status = "cancelled"
             return
@@ -1009,9 +1015,11 @@ class AuditOrchestrator(
                     "budget_exhausted": "budget_exhausted",
                     "cancelled": "cancelled",
                 }.get(self.status, "final")
-                result = (
-                    await self._save_orchestrator_checkpoint(kind, self.status)
-                    or await self._snapshot()
+                checkpoint_result = await self._save_orchestrator_checkpoint(kind, self.status)
+                result: AuditPipelineResult = (
+                    checkpoint_result
+                    if isinstance(checkpoint_result, AuditPipelineResult)
+                    else await self._snapshot()
                 )
                 if self.status != "failed" or not self.config.raise_on_error:
                     await self.bus.publish(

@@ -1,19 +1,21 @@
 """Wait for sibling reservations before declaring a concurrent audit out of tokens."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import aclosing
+from typing import Any
 
 from ..runtime import BudgetExhaustedError, LLMGateway, TokenBudget
 from ..runtime.gateway import TokenTotals
 
 
 class _PendingSettlement(Exception):
-    def __init__(self, event: asyncio.Event):
+    def __init__(self, event: asyncio.Event) -> None:
         self.event = event
 
 
 class AuditTokenBudget(TokenBudget):
-    def __init__(self, cap, *, max_cost_usd: float | None = None):
+    def __init__(self, cap: int | None, *, max_cost_usd: float | None = None) -> None:
         if max_cost_usd is not None and max_cost_usd < 0:
             raise ValueError("max_cost_usd must be nonnegative")
         super().__init__(cap)
@@ -77,12 +79,12 @@ class AuditTokenBudget(TokenBudget):
                 self.cost_known = False
         self._recompute_cost()
 
-    def check(self):
+    def check(self) -> None:
         self._check_cost_cap()
         if not self.in_flight:
             super().check()
 
-    def reserve(self, agent_id, prompt, output_limit):
+    def reserve(self, agent_id: str, prompt: int, output_limit: int) -> tuple[str, int]:
         self._check_cost_cap()
         try:
             reservation = super().reserve(agent_id, prompt, output_limit)
@@ -93,7 +95,7 @@ class AuditTokenBudget(TokenBudget):
         self.in_flight += 1
         return reservation
 
-    def settle(self, call_id: str, usage: TokenTotals):
+    def settle(self, call_id: str, usage: TokenTotals) -> None:
         super().settle(call_id, usage)
         reported_cost = "cost_usd" in usage.model_fields_set
         self.cost_known &= reported_cost
@@ -114,7 +116,7 @@ class AuditTokenBudget(TokenBudget):
 
 
 class AuditGateway(LLMGateway):
-    async def stream(self, *args, **kwargs):
+    async def stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         while True:
             self._check_cancelled()
             try:

@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any, Literal, get_args
 
@@ -209,13 +210,13 @@ class _ArtifactReader(ReadArtifactTool):
         "Read an artifact using either offset_lines/limit_lines (1-based lines) "
         "or offset/limit (0-based characters) across shared and conversation artifacts."
     )
-    args_model = _ArtifactArgs
+    args_model: Any = _ArtifactArgs
 
-    def __init__(self, ctx, context):
+    def __init__(self, ctx: AuditToolContext, context: ContextManager) -> None:
         super().__init__(ctx)
         self.context = context
 
-    async def execute(self, args: _ArtifactArgs) -> ToolExecutionResult:
+    async def execute(self, args: ReadArtifactArgs) -> ToolExecutionResult:
         fields = args.model_fields_set
         char_mode = ("offset" in fields or "limit" in fields) and not (
             "offset_lines" in fields or "limit_lines" in fields
@@ -231,9 +232,10 @@ class _ArtifactReader(ReadArtifactTool):
                     min(args.limit_lines, self.context.max_inline_lines),
                 )
                 return ToolExecutionResult(content=page[: self.context.max_inline_chars])
+            assert isinstance(args, ArtifactPage)
             return await self.context.artifact_reader.execute(args)
         except KeyError:
-            if char_mode:
+            if char_mode and isinstance(args, ArtifactPage):
                 try:
                     page = await self.board.artifacts.read_artifact_chars(
                         args.artifact_id,
@@ -332,9 +334,15 @@ class _SandboxEvidence:
             return
         self._synced_context = True
         calls: dict[str, tuple[str, dict[str, Any]]] = {}
-        for message in self.context.messages:
+        raw_messages: Sequence[Mapping[str, Any]] = self.context.messages
+        for message in raw_messages:
             if message.get("role") == "assistant":
-                for call in message.get("tool_calls") or ():
+                raw_calls = message.get("tool_calls") or ()
+                if not isinstance(raw_calls, Sequence) or isinstance(raw_calls, (str, bytes)):
+                    continue
+                for call in raw_calls:
+                    if not isinstance(call, Mapping):
+                        continue
                     fn = call.get("function") or {}
                     name = fn.get("name")
                     if name not in {"sandbox_exec", "sandbox_http"}:
@@ -505,7 +513,15 @@ async def _can_triage(ctx: AuditToolContext, slice_: AuditSlice, signal_ids: set
 
 
 class _AssignedSubmission(SubmitArtifactTool):
-    def __init__(self, ctx, slice_, finding_ids, evidence: _SandboxEvidence | None = None):
+    args_model: Any
+
+    def __init__(
+        self,
+        ctx: AuditToolContext,
+        slice_: AuditSlice | None,
+        finding_ids: Iterable[str],
+        evidence: _SandboxEvidence | None = None,
+    ) -> None:
         super().__init__(ctx)
         self.slice = slice_
         self.remaining = set(finding_ids)
@@ -533,7 +549,7 @@ class _AssignedSubmission(SubmitArtifactTool):
                             payload_schema["properties"][opt].pop("default", None)
         return schema
 
-    async def execute(self, args: Submission) -> ToolExecutionResult:
+    async def execute(self, args: Any) -> ToolExecutionResult:
         if isinstance(args, (_StaticVerifierSubmission, _SandboxVerifierSubmission)):
             # Convert exact role schema into canonical VerifierSubmission for parent persistence.
             raw = args.payload
@@ -571,7 +587,9 @@ class _AssignedSubmission(SubmitArtifactTool):
     async def _execute_canonical(self, args: Submission) -> ToolExecutionResult:
         payload = args.payload
         if isinstance(payload, (FindingInput, SliceComplete)):
-            if payload.slice_id is not None and payload.slice_id != self.slice.slice_id:
+            if self.slice is None or (
+                payload.slice_id is not None and payload.slice_id != self.slice.slice_id
+            ):
                 return ToolExecutionResult.failure("wrong_slice", "Use your assigned slice_id.")
             payload.slice_id = self.slice.slice_id
             if isinstance(payload, FindingInput):
@@ -736,7 +754,9 @@ class _CompleteSlice(_HunterSubmissionTool):
 
 
 class _AssignedBlackboard(BlackboardOpsTool):
-    def __init__(self, ctx, slice_):
+    args_model: Any
+
+    def __init__(self, ctx: AuditToolContext, slice_: AuditSlice | None) -> None:
         super().__init__(ctx)
         self.slice = slice_
         self.args_model = {
@@ -753,7 +773,7 @@ class _AssignedBlackboard(BlackboardOpsTool):
         )
         self.read_only = ctx.role in {"critic", "verifier"}
 
-    async def execute(self, args: ReadBlackboardArgs) -> ToolExecutionResult:
+    async def execute(self, args: Any) -> ToolExecutionResult:
         if args.action not in self.allowed_actions:
             return ToolExecutionResult.failure(
                 "outside_assignment",
@@ -779,7 +799,7 @@ def assignment_tools(
     finding_ids: list[str],
     allow_sandbox: bool,
     context: ContextManager,
-):
+) -> Iterable[BaseAuditTool[Any]]:
     tools = build_tools_for_role(ctx.role, ctx)
     evidence = None
     if ctx.role == "verifier":

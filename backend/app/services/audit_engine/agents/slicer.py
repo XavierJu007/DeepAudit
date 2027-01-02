@@ -2,10 +2,11 @@
 
 import re
 from collections import defaultdict, deque
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import PurePosixPath
 from posixpath import commonpath
 from sys import maxsize
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from ..audit_domain import domain_includes, normalize_audit_domain
@@ -25,18 +26,27 @@ MAX_SECOND_ORDER_SLICES = 20
 MAX_BUSINESS_LOGIC_SLICES = 20
 MAX_FULLSTACK_SLICES = 20
 MAX_UTILITY_DEMO_SLICES_STANDARD = 2
-_ALLOWED_SLICE_TYPES = frozenset(
-    {
-        "sast_cluster",
-        "entrypoint_module",
-        "sink_family",
-        "variant_expansion",
-        "call_chain",
-        "second_order",
-        "business_logic",
-    }
-)
-_FULLSTACK_KIND_TO_SLICE_TYPE = {
+SliceType = Literal[
+    "sast_cluster",
+    "entrypoint_module",
+    "sink_family",
+    "variant_expansion",
+    "call_chain",
+    "second_order",
+    "business_logic",
+]
+SlicePriority = Literal["P0", "P1", "P2"]
+
+_ALLOWED_SLICE_TYPES: dict[str, SliceType] = {
+    "sast_cluster": "sast_cluster",
+    "entrypoint_module": "entrypoint_module",
+    "sink_family": "sink_family",
+    "variant_expansion": "variant_expansion",
+    "call_chain": "call_chain",
+    "second_order": "second_order",
+    "business_logic": "business_logic",
+}
+_FULLSTACK_KIND_TO_SLICE_TYPE: dict[str, SliceType] = {
     "frontend_only_authz_gap": "business_logic",
     "stored_dom_xss_candidate": "second_order",
 }
@@ -59,8 +69,13 @@ _FAMILIES = {
 }
 
 
-def _chunks(files, signals_by_file, *, max_files: int = FILES_PER_SLICE):
-    chunk = []
+def _chunks(
+    files: Iterable[str],
+    signals_by_file: Mapping[str, Collection[str]],
+    *,
+    max_files: int = FILES_PER_SLICE,
+) -> Iterator[list[str]]:
+    chunk: list[str] = []
     signal_count = 0
     for path in files:
         count = len(signals_by_file.get(path, ()))
@@ -189,7 +204,10 @@ def _coalesce(
         directories.update(p for p in directory.parents if p.parts)
 
     for directory in sorted(directories, key=lambda p: (-len(p.parts), p)):
-        groups = defaultdict(dict)
+        groups: defaultdict[
+            tuple[SlicePriority, SliceType | None],
+            dict[tuple[int, int, bool], deque[tuple[int, AuditSlice]]],
+        ] = defaultdict(dict)
         siblings = sorted(
             by_directory.pop(directory),
             key=lambda s: (_small(s, max_small_files), -len(s.target_files), s.target_files),
@@ -241,7 +259,7 @@ def _add_hotspot_priorities(
     section: object,
     p0_files: set[str],
     p1_files: set[str],
-    norm,
+    norm: Callable[[Any], str | None],
 ) -> None:
     if not isinstance(section, dict):
         return
@@ -281,7 +299,7 @@ def _recon_priorities(
     if not recon_model:
         return p0_files, p1_files, ep_hints
 
-    def _norm(raw) -> str | None:
+    def _norm(raw: Any) -> str | None:
         if not raw:
             return None
         try:
@@ -328,7 +346,9 @@ def _is_utility_or_demo_path(path: str) -> bool:
     return bool(tokens & _UTILITY_DEMO_DIRS)
 
 
-def _boost_rank(rank: str, files: Iterable[str], p0_files: set[str], p1_files: set[str]) -> str:
+def _boost_rank(
+    rank: SlicePriority, files: Iterable[str], p0_files: set[str], p1_files: set[str]
+) -> SlicePriority:
     for path in files:
         if path in p0_files:
             return "P0"
@@ -365,7 +385,7 @@ class RiskWeightedSlicer:
         target_files: Collection[str] | None = None,
         recon_model: dict | None = None,
         call_chains: Iterable[object] | None = None,
-        coverage_ledger: object | None = None,
+        coverage_ledger: Any = None,
         truth_anomalies: Collection[str] = (),
         second_order_seeds: Iterable[dict] = (),
         business_logic_seeds: Iterable[dict] = (),
@@ -431,10 +451,12 @@ class RiskWeightedSlicer:
         interpolated_mappers = {
             path for path, record in risk.items() if "mybatis_sql_interpolation" in record.risk_tags
         }
-        by_file = defaultdict(set)
-        signal_groups = defaultdict(lambda: defaultdict(list))
-        priority = {}
-        severity = defaultdict(int)
+        by_file: defaultdict[str, set[str]] = defaultdict(set)
+        signal_groups: defaultdict[tuple[str, str], defaultdict[str, list[str]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        priority: dict[str, SlicePriority] = {}
+        severity: defaultdict[str, int] = defaultdict(int)
         truth_signal_p0_files: set[str] = set()
         truth_signal_p1_files: set[str] = set()
         for signal in signals:
@@ -542,7 +564,15 @@ class RiskWeightedSlicer:
 
         candidates = []
 
-        def add(kind, title, files, rank, *, slice_id=None, hints=()):
+        def add(
+            kind: SliceType,
+            title: str,
+            files: list[str],
+            rank: SlicePriority,
+            *,
+            slice_id: str | None = None,
+            hints: Iterable[str] = (),
+        ) -> None:
             if files:
                 candidates.append(
                     AuditSlice(
@@ -585,7 +615,7 @@ class RiskWeightedSlicer:
         proposal_count = len(candidates)
         proposal_file_sets = [set(item.target_files) for item in candidates[:proposal_count]]
 
-        def _chain_field(chain: object, name: str, default=None):
+        def _chain_field(chain: object, name: str, default: Any = None) -> Any:
             return (
                 chain.get(name, default)
                 if isinstance(chain, dict)
@@ -688,13 +718,13 @@ class RiskWeightedSlicer:
         ) and self.audit_profile != "quick":
 
             def _build_seed_slices(
-                raw_seeds: list[dict],
+                raw_seeds: list[dict[str, Any]],
                 *,
                 source_tag: str,
-                forced_slice_type: str | None,
+                forced_slice_type: SliceType | None,
                 limit: int,
             ) -> list[AuditSlice]:
-                merged_by_key: dict[tuple[str, tuple[str, ...]], AuditSlice] = {}
+                merged_by_key: dict[tuple[SliceType, tuple[str, ...]], AuditSlice] = {}
                 for seed in raw_seeds:
                     if not isinstance(seed, dict):
                         continue
@@ -714,6 +744,7 @@ class RiskWeightedSlicer:
                     if not valid_files:
                         continue
                     sorted_files = sorted(valid_files)
+                    slice_type: SliceType
                     if forced_slice_type is not None:
                         slice_type = forced_slice_type
                     else:
@@ -721,12 +752,15 @@ class RiskWeightedSlicer:
                         candidate_type = str(seed.get("slice_type") or "").strip()
                         slice_type = _FULLSTACK_KIND_TO_SLICE_TYPE.get(
                             kind,
-                            candidate_type
-                            if candidate_type in _ALLOWED_SLICE_TYPES
-                            else "sink_family",
+                            _ALLOWED_SLICE_TYPES.get(candidate_type, "sink_family"),
                         )
-                    raw_prio = str(seed.get("priority") or "").strip().upper()
-                    if raw_prio not in {"P0", "P1"}:
+                    raw_prio_str = str(seed.get("priority") or "").strip().upper()
+                    raw_prio: SlicePriority
+                    if raw_prio_str == "P0":
+                        raw_prio = "P0"
+                    elif raw_prio_str == "P1":
+                        raw_prio = "P1"
+                    else:
                         conf = str(seed.get("confidence") or "").strip().lower()
                         raw_prio = "P0" if conf == "high" else "P1"
                     rank = _boost_rank(raw_prio, sorted_files, p0_boost_files, p1_boost_files)
@@ -820,7 +854,7 @@ class RiskWeightedSlicer:
                 return 4
             return 3
 
-        def order(item):
+        def order(item: AuditSlice) -> tuple[str, int, int, float]:
             return (
                 item.priority,
                 _surface_tier(item),
@@ -851,7 +885,7 @@ class RiskWeightedSlicer:
 
         def _file_line_count(path: str) -> int:
             if path in risk:
-                return risk[path].line_count
+                return int(risk[path].line_count)
             try:
                 resolved = (index.repo_root / path).resolve(strict=True)
                 if not resolved.is_relative_to(root_resolved_for_loc) or not resolved.is_file():
@@ -867,7 +901,7 @@ class RiskWeightedSlicer:
         ) -> list[AuditSlice]:
             if not micro_label or not items:
                 return items
-            file_priority: dict[str, str] = {}
+            file_priority: dict[str, SlicePriority] = {}
             ordered_files: list[str] = []
             for item in sorted(items, key=lambda s: (*order(s), s.slice_id)):
                 for path in sorted(item.target_files):
@@ -891,10 +925,10 @@ class RiskWeightedSlicer:
                 if len(ordered_files) > 6:
                     return items
                 total_lines = sum(risk[p].line_count for p in ordered_files if p in risk)
-            by_priority: dict[str, list[str]] = defaultdict(list)
+            by_priority: dict[SlicePriority, list[str]] = defaultdict(list)
             for path in ordered_files:
                 by_priority[file_priority[path]].append(path)
-            chunk_groups: list[tuple[str, list[str]]] = []
+            chunk_groups: list[tuple[SlicePriority, list[str]]] = []
             if is_security_small_repo and len(scope_files) <= 8 and total_lines <= 800:
                 chunk_groups.append((min(by_priority), sorted(ordered_files)))
             elif not is_security_small_repo and len(ordered_files) <= 4 and total_lines <= 1000:
@@ -982,11 +1016,12 @@ class RiskWeightedSlicer:
                 owners.update(dict.fromkeys(new, item))
                 quick_slices.append(item)
 
-            by_rank: dict[str, list[str]] = defaultdict(list)
+            by_rank: dict[SlicePriority, list[str]] = defaultdict(list)
             for path in sorted(
                 (non_test_sources | template_signal_files | required).difference(owners)
             ):
                 sig_ranks = [priority[s] for s in by_file[path]]
+                rank: SlicePriority
                 if path in p0_boost_files or "P0" in sig_ranks:
                     rank = "P0"
                 elif path in p1_boost_files or path in entries or "P1" in sig_ranks:
@@ -995,7 +1030,8 @@ class RiskWeightedSlicer:
                     rank = "P2"
                 by_rank[rank].append(path)
 
-            for rank in ("P0", "P1", "P2"):
+            quick_ranks: tuple[SlicePriority, ...] = ("P0", "P1", "P2")
+            for rank in quick_ranks:
                 ordered_files = sorted(
                     by_rank[rank],
                     key=lambda p: (
@@ -1007,7 +1043,7 @@ class RiskWeightedSlicer:
                 )
                 for chunk in _chunks(ordered_files, by_file, max_files=QUICK_FILES_PER_SLICE):
                     sigs = sorted({s for p in chunk for s in by_file[p]})
-                    kind = "sast_cluster" if sigs else "entrypoint_module"
+                    kind: SliceType = "sast_cluster" if sigs else "entrypoint_module"
                     dirs = sorted({_module(p) for p in chunk})
                     label = dirs[0] if len(dirs) == 1 else f"{dirs[0]} (+{len(dirs) - 1})"
                     quick_slices.append(
@@ -1061,8 +1097,8 @@ class RiskWeightedSlicer:
                     chunk,
                     min(ranks[p] for p in chunk),
                 )
-        for directory, paths in sorted(entry_groups.items()):
-            for chunk in _chunks(sorted(paths), by_file):
+        for directory, entry_paths in sorted(entry_groups.items()):
+            for chunk in _chunks(sorted(entry_paths), by_file):
                 high = any(p in risk and risk[p].risk_score >= 0.48 for p in chunk)
                 add(
                     "entrypoint_module",
@@ -1080,30 +1116,31 @@ class RiskWeightedSlicer:
                 for chunk in _chunks([mapper, interface], by_file):
                     add("sink_family", f"MyBatis mapper {mapper}", chunk, rank)
 
-        sinks = defaultdict(list)
+        sinks: defaultdict[tuple[str, str], list[str]] = defaultdict(list)
         for path, record in risk.items():
-            family = next((_FAMILIES[tag] for tag in _FAMILIES if tag in record.risk_tags), None)
-            if family and path not in entries and path not in by_file:
-                sinks[_module(path), family].append(path)
-        for (directory, family), paths in sorted(sinks.items()):
+            sink_family = next((_FAMILIES[tag] for tag in _FAMILIES if tag in record.risk_tags), None)
+            if sink_family and path not in entries and path not in by_file:
+                sinks[_module(path), sink_family].append(path)
+        for (directory, sink_family_name), paths in sorted(sinks.items()):
             for chunk in _chunks(sorted(paths, key=lambda p: (-risk[p].risk_score, p)), by_file):
                 high = any(risk[p].risk_score >= 0.24 for p in chunk)
                 add(
                     "sink_family",
                     f"{domain_label}: {directory}"
                     if domain_label
-                    else f"{family} in {directory}",
+                    else f"{sink_family_name} in {directory}",
                     chunk,
                     "P1" if high else "P2",
                 )
 
         if recon_model is not None:
             planned = {p for item in candidates for p in item.target_files}
-            for rank, recon_set, label in (
+            recon_tiers: tuple[tuple[SlicePriority, set[str], str], ...] = (
                 ("P0", recon_p0, "Recon P0"),
                 ("P1", recon_p1, "Recon P1"),
-            ):
-                grouped = defaultdict(list)
+            )
+            for recon_rank, recon_set, label in recon_tiers:
+                grouped: defaultdict[str, list[str]] = defaultdict(list)
                 for path in sorted(recon_set - planned):
                     grouped[_module(path)].append(path)
                 for directory, paths in sorted(grouped.items()):
@@ -1112,7 +1149,7 @@ class RiskWeightedSlicer:
                             "entrypoint_module",
                             f"{domain_label or label}: {directory}",
                             chunk,
-                            rank,
+                            recon_rank,
                         )
                         planned.update(chunk)
 
@@ -1161,7 +1198,8 @@ class RiskWeightedSlicer:
         # Reserve architect assignments first, then multi-hop call_chain and Wave 14B slices
         # (kept intact and never coalesced), then deterministic slices for remaining unowned files.
         owners = {}
-        architect, deterministic = [], []
+        architect: list[AuditSlice] = []
+        deterministic: list[AuditSlice] = []
         chain_owned_files = {p for item in call_chain_slices for p in item.target_files}
         special_owned_files = chain_owned_files | {
             p for item in wave14b_slices for p in item.target_files

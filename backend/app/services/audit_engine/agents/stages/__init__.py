@@ -13,7 +13,7 @@ import os
 import posixpath
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Coroutine, Iterable, Mapping
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -150,6 +150,17 @@ def _project_repro_lessons_path(project_id: Any) -> Path:
         return base / "repro_lessons" / f"{safe_key}.json"
     return base / "repro_lessons.json"
 
+async def _await_value(awaitable: Awaitable[Any]) -> Any:
+    return await awaitable
+
+
+def _run_awaitable_threadsafe(
+    value: Awaitable[Any], loop: asyncio.AbstractEventLoop, *, timeout: float
+) -> Any:
+    coro: Coroutine[Any, Any, Any] = value if inspect.iscoroutine(value) else _await_value(value)
+    return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
+
+
 class _LoopBoundRepairLLM:
     """Thread-safe sync adapter bridging async LLMService calls into asyncio.to_thread."""
 
@@ -165,7 +176,7 @@ class _LoopBoundRepairLLM:
             raise RuntimeError("Repair LLM does not expose chat_completion")
         result = call_fn(messages, **kwargs)
         if inspect.isawaitable(result):
-            return asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=45)
+            return _run_awaitable_threadsafe(result, self._loop, timeout=45)
         return result
 
 class _LoopBoundSandboxProxy:
@@ -180,8 +191,8 @@ class _LoopBoundSandboxProxy:
     def exec(self, cmd: str, timeout: float = 15.0, **kwargs: Any) -> Any:
         result = self._sandbox.exec(cmd, timeout=timeout, **kwargs)
         if inspect.isawaitable(result):
-            return asyncio.run_coroutine_threadsafe(result, self._loop).result(
-                timeout=max(5.0, float(timeout) + 5.0)
+            return _run_awaitable_threadsafe(
+                result, self._loop, timeout=max(5.0, float(timeout) + 5.0)
             )
         return result
 
@@ -194,7 +205,7 @@ class _LoopBoundSandboxProxy:
     ) -> Any:
         result = self._sandbox.exec_detached(cmd, workdir=workdir, env=env)
         if inspect.isawaitable(result):
-            return asyncio.run_coroutine_threadsafe(result, self._loop).result(timeout=15.0)
+            return _run_awaitable_threadsafe(result, self._loop, timeout=15.0)
         return result
 
 def _is_verification_complete(finding: dict[str, Any]) -> bool:
@@ -327,11 +338,11 @@ def _extract_recon_routes(recon_model: object | None) -> list[dict] | None:
     seen: set[tuple[str, int, str, str]] = set()
 
     def _add(
-        file_path: object,
-        line: object,
-        method: object,
-        path: object,
-        handler: object = None,
+        file_path: Any,
+        line: Any,
+        method: Any,
+        path: Any,
+        handler: Any = None,
     ) -> None:
         fp = str(file_path or "").strip()
         p = str(path or "").strip()
@@ -481,6 +492,7 @@ def _sanitize_ux_value(value: Any, root: Path | None) -> Any:
     return value
 
 def _items_from_collection(raw: Any) -> list[dict[str, Any]]:
+    values: Iterable[Any]
     if isinstance(raw, dict):
         values = raw.values()
     elif isinstance(raw, (list, tuple)):

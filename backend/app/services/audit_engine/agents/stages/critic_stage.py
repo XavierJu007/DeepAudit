@@ -52,6 +52,7 @@ from . import (
     _sanitize_ux_value,
     _should_fast_path_verifier,
 )
+from .contracts import _StageHostMixin
 
 _MAX_ARBITRATIONS = 3
 
@@ -195,7 +196,7 @@ def _merge_counter_evidence(
     return merged
 
 
-class CriticStageMixin:
+class CriticStageMixin(_StageHostMixin):
     """Single/batch Critic review, dual-critic consensus, arbitration, and prompt guards."""
 
     def _should_use_dual_critic(self, finding: dict) -> bool:
@@ -356,9 +357,13 @@ class CriticStageMixin:
                     name=node.name,
                     system_prompt=system_prompt,
                     max_iterations=30,
+                    max_extension_iterations=0,
+                    max_tool_concurrency=6,
                     timeout_seconds=self.config.agent_timeout_seconds,
+                    stall_limit=3,
                     require_terminal_tool=True,
                     temperature=self.config.audit_temperature,
+                    max_tokens=None,
                     tool_memo=self.tool_memo,
                 ),
                 gateway,
@@ -494,7 +499,7 @@ class CriticStageMixin:
                 if winner.critic_reasoning
                 else fallback_note
             )
-            updated = (await self.board.add_finding(stored)).model_dump()
+            updated: dict[str, Any] = (await self.board.add_finding(stored)).model_dump()
             updated = await self._apply_sanitizer_proof(updated)
             # Concurrent Dual-Critic siblings share no temporal order in self.nodes, so mark
             # covered failed sibling(s) superseded here once the surviving/retry verdict lands.
@@ -606,8 +611,8 @@ class CriticStageMixin:
             reasoning_parts.append(f"[Skeptic Critic] {s_finding.critic_reasoning.strip()}")
         stored.critic_reasoning = "\n".join(reasoning_parts)
 
-        updated = (await self.board.add_finding(stored)).model_dump()
-        updated = await self._apply_sanitizer_proof(updated)
+        updated_dual: dict[str, Any] = (await self.board.add_finding(stored)).model_dump()
+        updated_dual = await self._apply_sanitizer_proof(updated_dual)
         escalated = False
         if (
             not consensus
@@ -616,8 +621,8 @@ class CriticStageMixin:
             and self._dual_critic_arbitrations < _MAX_DUAL_CRITIC_ARBITRATIONS
         ):
             escalated = True
-            updated = await self._arbitrate_finding(
-                updated,
+            updated_dual = await self._arbitrate_finding(
+                updated_dual,
                 disagreement_reason,
                 dual_critic_dispute=True,
             )
@@ -634,7 +639,7 @@ class CriticStageMixin:
             }
         )
         self.repo_stats["dual_critic_decisions"] = list(self._dual_critic_decisions)
-        return updated
+        return updated_dual
 
     async def _review_one(
         self,
@@ -646,7 +651,8 @@ class CriticStageMixin:
         ids = [finding["finding_id"]]
         role = "verifier" if verify else "critic"
         if verify and _orch_attr("_should_fast_path_verifier", _should_fast_path_verifier)(finding, audit_domain=self.audit_domain):
-            return await self._apply_low_info_static_fast_path(ids[0])
+            fast_res = await self._apply_low_info_static_fast_path(ids[0])
+            return fast_res if isinstance(fast_res, dict) else None
         checkpoint = self.finding_checkpoints.get((role, ids[0]))
         if checkpoint:
             submitted = {a.get("finding_id") for a in checkpoint["state"]["submitted_artifacts"]}
@@ -782,7 +788,8 @@ class CriticStageMixin:
                 gateway_override=critic_gateway,
             )
         post_snapshot = await self.board.to_snapshot()
-        updated = post_snapshot["findings"].get(ids[0])
+        raw_updated = post_snapshot["findings"].get(ids[0])
+        updated: dict[str, Any] | None = raw_updated if isinstance(raw_updated, dict) else None
         if not verify and updated is not None:
             updated = await self._apply_sanitizer_proof(updated)
             should_arb, support_reason = self._should_arbitrate(updated, post_snapshot)
@@ -965,7 +972,7 @@ class CriticStageMixin:
                 reviewed.append(updated)
         return reviewed
 
-    async def _review(self, *, verify: bool):
+    async def _review(self, *, verify: bool) -> None:
         if verify and not self.config.enable_verifier:
             return
         snapshot = await self.board.to_snapshot()
@@ -1007,7 +1014,7 @@ class CriticStageMixin:
                 for path in {f["file_path"] for f in findings}
             }
 
-        async def review(batch):
+        async def review(batch: list[dict[str, Any]]) -> None:
             if verify:
                 await self._review_one(batch[0], verify=True, candidate_tests=candidate_tests)
             elif len(batch) == 1:
@@ -1015,7 +1022,7 @@ class CriticStageMixin:
             else:
                 await self._review_critic_batch(batch, candidate_tests=candidate_tests)
 
-        async def review_and_save(batch):
+        async def review_and_save(batch: list[dict[str, Any]]) -> None:
             try:
                 await review(batch)
             finally:
@@ -1058,7 +1065,7 @@ class CriticStageMixin:
                 file_key = str(batch[0].get("slice_id") or batch[0].get("file_path") or "")
                 batches_by_file[file_key].append(batch)
 
-            async def review_file_batches(file_batches: list[list[dict]]):
+            async def review_file_batches(file_batches: list[list[dict[str, Any]]]) -> None:
                 for batch in file_batches:
                     if self.cancel.is_set() or self.budget_limited:
                         return
@@ -1194,7 +1201,7 @@ class CriticStageMixin:
             call_supergraph=self.call_supergraph,
             tool_memo=self.tool_memo,
         )
-        tools = [
+        tools: list[BaseAuditTool[Any]] = [
             ReadCodeTool(ctx),
             SymbolNavTool(ctx),
             TraceCallChainTool(ctx),
@@ -1224,9 +1231,13 @@ class CriticStageMixin:
                 name=f"Arbiter {fid}",
                 system_prompt=arbiter_prompt,
                 max_iterations=6,
+                max_extension_iterations=0,
+                max_tool_concurrency=6,
                 timeout_seconds=self.config.agent_timeout_seconds,
+                stall_limit=3,
                 require_terminal_tool=True,
                 temperature=self.config.audit_temperature,
+                max_tokens=None,
                 tool_memo=self.tool_memo,
             ),
             arbiter_gateway,
@@ -1302,10 +1313,11 @@ class CriticStageMixin:
             elif decision == "uphold_rejection" and dual_critic_dispute:
                 stored.critic_verdict = "rejected_fp"
             updated = await self.board.add_finding(stored)
-            return updated.model_dump()
+            dumped: dict[str, Any] = updated.model_dump()
+            return dumped
         return finding
 
-    async def _apply_low_info_static_fast_path(self, finding_id: str) -> dict | None:
+    async def _apply_low_info_static_fast_path(self, finding_id: str) -> Any:
         async with self.board._lock:
             cand = self.board._state.findings.get(finding_id)
             if cand is None:
@@ -1530,7 +1542,8 @@ class CriticStageMixin:
 
         stored.verification_artifact = artifact
         updated = await self.board.add_finding(stored)
-        return updated.model_dump()
+        result: dict[str, Any] = updated.model_dump()
+        return result
 
     def _server_only_facts_for_prompt(
         self,

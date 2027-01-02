@@ -11,7 +11,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 
 from ...blackboard import (
     AuditBlackboard,
@@ -26,6 +26,8 @@ from ...pipeline import (
     AgentTreeNodeRecord,
     AuditCoverage,
     AuditPipelineResult,
+    AuditStatus,
+    AuditUsage,
     _compact_agent_checkpoint,
 )
 from ...project_security_memory import ProjectSecurityMemory
@@ -37,6 +39,7 @@ from . import (
     _sanitize_ux_string,
     _sanitize_ux_value,
 )
+from .contracts import _StageHostMixin
 
 
 def _compute_file_hashes(root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
@@ -84,7 +87,7 @@ def _strip_review_fields_for_slice_memory(finding: dict[str, Any]) -> dict[str, 
     return cleaned
 
 
-class MemoryCheckpointMixin:
+class MemoryCheckpointMixin(_StageHostMixin):
     """Snapshot/sync/checkpoint management, stage telemetry, and project/slice security memory."""
 
     async def _snapshot(self, board: dict | None = None) -> AuditPipelineResult:
@@ -139,7 +142,7 @@ class MemoryCheckpointMixin:
         return AuditPipelineResult(
             task_id=self.config.task_id,
             phase=self.phase,
-            status=self.status,
+            status=cast(AuditStatus, self.status),
             repo_stats=deepcopy(self.repo_stats),
             blackboard_notes=board,
             slices=slices,
@@ -147,7 +150,7 @@ class MemoryCheckpointMixin:
             findings=findings,
             coverage=coverage,
             security_score=score,
-            usage=usage,
+            usage=AuditUsage.model_validate(usage),
             agent_nodes=[
                 node.model_copy(
                     update={"checkpoint_state": _compact_agent_checkpoint(node.checkpoint_state)}
@@ -160,20 +163,21 @@ class MemoryCheckpointMixin:
             error=self.error,
         )
 
-    async def _sync(self, board: dict | None = None):
+    async def _sync(self, snapshot: dict[str, Any] | None = None) -> Any:
         if self.on_state_sync or self.on_checkpoint:
-            result = await self._snapshot(board)
+            result = await self._snapshot(snapshot)
             if self.on_state_sync:
                 await self.on_state_sync(result)
             return result
+        return None
 
-    async def _save_orchestrator_checkpoint(self, checkpoint_type: str, checkpoint_name: str):
+    async def _save_orchestrator_checkpoint(self, kind: str, name: str) -> Any:
         async with self.checkpoint_lock:
             board = await self.board.to_snapshot() if self.on_checkpoint else None
-            result = await self._sync(board)
-            if self.on_checkpoint is None:
+            result: AuditPipelineResult | None = await self._sync(board)
+            if self.on_checkpoint is None or board is None or result is None:
                 return result
-            state = {
+            state: dict[str, Any] = {
                 "version": 2,
                 "phase": self.phase,
                 "status": self.status,
@@ -208,8 +212,8 @@ class MemoryCheckpointMixin:
                     "total_tokens": self.budget.usage.total_tokens,
                     "tool_calls": sum(n.tool_calls for n in self.nodes.values()),
                     "findings_count": len(board["findings"]),
-                    "checkpoint_type": checkpoint_type,
-                    "checkpoint_name": checkpoint_name,
+                    "checkpoint_type": kind,
+                    "checkpoint_name": name,
                     "state_data": state,
                 }
             )
@@ -217,7 +221,7 @@ class MemoryCheckpointMixin:
             self._checkpoint_warning_count = len(state["warnings"])
             return result
 
-    async def _restore(self, state: dict):
+    async def _restore(self, state: dict[str, Any]) -> None:
         if state["blackboard"]["task_id"] != self.config.task_id:
             raise ValueError("Checkpoint belongs to another task")
         self.board = await AuditBlackboard.from_snapshot(state["blackboard"], self.task_dir)
@@ -299,10 +303,16 @@ class MemoryCheckpointMixin:
                     self.finding_checkpoints[node.role, fid] = ckpt
         self.budget.account_interrupted_calls()
 
-    async def _save_slice_state(self, item: AuditSlice):
+    async def _save_slice_state(self, slice_: AuditSlice) -> None:
+        if self.on_checkpoint is None:
+            return
         async with self.checkpoint_lock:
-            value = item.model_dump()
-            elapsed = self._prior_duration_ms + round((_orch_attr("monotonic", monotonic)() - self._run_started) * 1000)
+            value = slice_.model_dump()
+            elapsed = self._prior_duration_ms + (
+                round((_orch_attr("monotonic", monotonic)() - self._run_started) * 1000)
+                if self._run_started is not None
+                else 0
+            )
             await self.on_checkpoint(
                 {
                     "agent_id": "orchestrator",
@@ -310,16 +320,16 @@ class MemoryCheckpointMixin:
                     "agent_type": "orchestrator",
                     "status": self.status,
                     "checkpoint_type": "slice_state",
-                    "checkpoint_name": f"slice:{item.slice_id}",
-                    "state_data": {"version": 2, "phase": self.phase, "slice_id": item.slice_id},
+                    "checkpoint_name": f"slice:{slice_.slice_id}",
+                    "state_data": {"version": 2, "phase": self.phase, "slice_id": slice_.slice_id},
                     "metadata": {
                         "active_duration_ms": elapsed,
-                        "blackboard_delta": {"slices": {item.slice_id: value}},
+                        "blackboard_delta": {"slices": {slice_.slice_id: value}},
                     },
                 }
             )
             if self._last_checkpoint_board is not None:
-                self._last_checkpoint_board["slices"][item.slice_id] = value
+                self._last_checkpoint_board["slices"][slice_.slice_id] = value
 
     async def _hydrate_project_security_memory(self) -> None:
         if not getattr(self.config, "enable_project_security_memory", True):
@@ -465,12 +475,12 @@ class MemoryCheckpointMixin:
         for key in all_keys:
             comp = comp_summaries.get(key)
             bb = bb_summaries.get(key)
-            fp = (
+            raw_fp = (
                 getattr(comp, "file_path", None)
                 if comp is not None
                 else (bb.get("file_path") if isinstance(bb, dict) else None)
             )
-            norm_fp = str(fp or "").replace("\\", "/").lstrip("./")
+            norm_fp = str(raw_fp or "").replace("\\", "/").lstrip("./")
             if norm_fp and norm_fp not in incomplete_files:
                 candidate_files.add(norm_fp)
         if not candidate_files:
@@ -1065,22 +1075,23 @@ class MemoryCheckpointMixin:
 
         raw_map = plan_artifact.get("project_map")
         if isinstance(raw_map, dict):
-            baseline = (
-                deepcopy(self.recon_model["baseline_project_map"])
+            recon_base_map = (
+                self.recon_model.get("baseline_project_map")
                 if isinstance(self.recon_model, dict)
-                and isinstance(self.recon_model.get("baseline_project_map"), dict)
-                else deepcopy(self.repo_stats.get("project_map"))
-                if isinstance(self.repo_stats.get("project_map"), dict)
+                else None
+            )
+            repo_proj_map = self.repo_stats.get("project_map")
+            baseline: dict[str, Any] = (
+                deepcopy(recon_base_map)
+                if isinstance(recon_base_map, dict)
+                else deepcopy(repo_proj_map)
+                if isinstance(repo_proj_map, dict)
                 else {}
             )
-            arch_cj = (
-                raw_map.get("crown_jewels") if isinstance(raw_map.get("crown_jewels"), dict) else {}
-            )
-            base_cj = (
-                baseline.get("crown_jewels")
-                if isinstance(baseline.get("crown_jewels"), dict)
-                else {}
-            )
+            raw_arch_cj = raw_map.get("crown_jewels")
+            arch_cj: dict[str, Any] = raw_arch_cj if isinstance(raw_arch_cj, dict) else {}
+            raw_base_cj = baseline.get("crown_jewels")
+            base_cj: dict[str, Any] = raw_base_cj if isinstance(raw_base_cj, dict) else {}
             merged_controls = (
                 raw_map.get("security_controls")
                 if isinstance(raw_map.get("security_controls"), list)
