@@ -553,7 +553,7 @@ async def run_composite_chain_live_verification(
                     "error": resp.get("error"),
                 }
             ]
-            canary = step_dict.get("canary_token") or finding.get("canary_token")
+            step_canary = step_dict.get("canary_token") or finding.get("canary_token")
             expected_obs = str(
                 step_dict.get("expected_observation") or finding.get("expected_observation") or ""
             ).strip()
@@ -577,7 +577,7 @@ async def run_composite_chain_live_verification(
                     "live_reproduced",
                     transcript,
                     candidate_summary,
-                    canary_token=str(canary) if canary else None,
+                    canary_token=str(step_canary) if step_canary else None,
                     vulnerability_type=vuln_type,
                 )
                 ev_summary = candidate_summary or f"HTTP {status_code} lacked positive proof"
@@ -712,7 +712,7 @@ async def run_single_finding_blind_reproduction(
                         redact_secrets(str(exc)),
                     )
                     active_sessions = None
-            return await _br_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
+            ext_result: BlindReproResult = await _br_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
                 finding,
                 transport=transport,
                 llm_service=llm_service,
@@ -722,6 +722,7 @@ async def run_single_finding_blind_reproduction(
                 sessions=active_sessions,
                 fallback_llm_service=fallback_llm_service,
             )
+            return ext_result
 
     # managed_stack mode
     if project_root is None or not Path(project_root).is_dir():
@@ -778,7 +779,7 @@ async def run_single_finding_blind_reproduction(
                     redact_secrets(str(exc)),
                 )
                 active_sessions = None
-        return await _br_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
+        managed_result: BlindReproResult = await _br_attr("run_blind_reproduction_for_finding", run_blind_reproduction_for_finding)(
             finding,
             transport=transport_managed,
             llm_service=llm_service,
@@ -790,6 +791,7 @@ async def run_single_finding_blind_reproduction(
             sessions=active_sessions,
             fallback_llm_service=fallback_llm_service,
         )
+        return managed_result
     except Exception as exc:
         return BlindReproResult(
             verdict="env_error",

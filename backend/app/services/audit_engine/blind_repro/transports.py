@@ -164,7 +164,8 @@ class ManagedStackHttpTransport:
         reader = getattr(self._stack, "aread_canary_hits", None)
         if not callable(reader):
             return []
-        return await reader(token=token)
+        hits: list[dict[str, Any]] = await reader(token=token)
+        return hits
 
     async def probe_http(
         self,
@@ -216,7 +217,7 @@ class ManagedStackHttpTransport:
             )
         stack_burst = getattr(self._stack, "probe_http_burst", None)
         if callable(stack_burst):
-            return await stack_burst(
+            burst_results: list[dict[str, Any]] = await stack_burst(
                 norm_method,
                 path,
                 concurrency=concurrency,
@@ -226,6 +227,7 @@ class ManagedStackHttpTransport:
                 cookies=cookies,
                 timeout=timeout,
             )
+            return burst_results
         return list(
             await asyncio.gather(
                 *(
@@ -790,7 +792,7 @@ async def execute_blind_http_burst(
 
         async def _one() -> dict[str, Any]:
             async with sem:
-                return await _br_attr("_dispatch_chain_http", _dispatch_chain_http)(
+                dispatched: dict[str, Any] = await _br_attr("_dispatch_chain_http", _dispatch_chain_http)(
                     transport,
                     method=norm_method,
                     path=path,
@@ -800,6 +802,7 @@ async def execute_blind_http_burst(
                     cookies=cookies,
                     timeout=clamped_timeout,
                 )
+                return dispatched
 
         responses = await asyncio.gather(*(_one() for _ in range(concurrency)))
 
@@ -921,7 +924,7 @@ class _ChainStateTransport:
             cookies=cookies,
             include_auth=include_auth,
         )
-        resp = await _br_attr("_dispatch_chain_http", _dispatch_chain_http)(
+        resp: dict[str, Any] = await _br_attr("_dispatch_chain_http", _dispatch_chain_http)(
             self._inner,
             method=method,
             path=sub_path,

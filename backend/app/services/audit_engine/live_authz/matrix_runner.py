@@ -122,7 +122,8 @@ def probe_live_authz_matrix(route_matrix: Any, transport: Any, sessions: MultiRo
         baseline = spa_fallback_bodies.get(role)
         if baseline is None:
             return False
-        return _la_attr('_canonical_body', _canonical_body)(str(resp.get('body_preview') or '')) == baseline
+        body_canon: str = _la_attr('_canonical_body', _canonical_body)(str(resp.get('body_preview') or ''))
+        return body_canon == baseline
     for route in deduped_routes:
         raw_method = str(route.get('method') or 'GET').strip().upper()
         probe_method = 'GET' if raw_method == 'ANY' else raw_method
@@ -299,7 +300,7 @@ def provision_multirole_sessions(stack: Any, truth_table: Any=None, route_matrix
     All explicit/discovered/generated passwords, cookies, and tokens are registered
     for redaction and are never exposed in ``to_public_dict()`` or notes.
     """
-    jar = _la_attr('MultiRoleSessionJar', MultiRoleSessionJar)()
+    jar: MultiRoleSessionJar = _la_attr('MultiRoleSessionJar', MultiRoleSessionJar)()
     run_tag = _la_attr('secrets', secrets).token_hex(3)
     creds: dict[str, tuple[str, str]] = {}
     for role in ('admin', 'user_a', 'user_b'):

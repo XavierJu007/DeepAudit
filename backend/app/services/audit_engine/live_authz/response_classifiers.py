@@ -108,15 +108,15 @@ def _normalize_response(raw: Any, duration_ms: int) -> dict[str, Any]:
     status = getattr(raw, 'status_code', 0)
     raw_headers = getattr(raw, 'headers', None) or {}
     headers = dict(raw_headers.items()) if hasattr(raw_headers, 'items') else {}
-    set_cookies: list[str] = []
+    resp_set_cookies: list[str] = []
     if hasattr(raw_headers, 'get_list'):
-        set_cookies = list(raw_headers.get_list('set-cookie'))
+        resp_set_cookies = list(raw_headers.get_list('set-cookie'))
     text = getattr(raw, 'text', None)
     if text is None:
         content = getattr(raw, 'content', b'')
         text = content.decode('utf-8', errors='replace') if isinstance(content, bytes) else str(content)
     text_str = str(text or '')
-    return {'status_code': int(status or 0), 'headers': headers, 'set_cookies': set_cookies, 'body_preview': text_str[:_la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS)], 'body_truncated': len(text_str) > _la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS), 'duration_ms': duration_ms, 'error': None}
+    return {'status_code': int(status or 0), 'headers': headers, 'set_cookies': resp_set_cookies, 'body_preview': text_str[:_la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS)], 'body_truncated': len(text_str) > _la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS), 'duration_ms': duration_ms, 'error': None}
 
 
 def _invoke_transport(transport: Any, method: str, path: str, *, headers: dict[str, str], cookies: dict[str, str], json_body: Any=None) -> dict[str, Any]:
@@ -133,7 +133,8 @@ def _invoke_transport(transport: Any, method: str, path: str, *, headers: dict[s
         if _la_attr('inspect', inspect).isawaitable(result):
             result = _la_attr('_run_awaitable_sync', _run_awaitable_sync)(result)
         duration_ms = int((_la_attr('time', time).monotonic() - started) * 1000)
-        return _la_attr('_normalize_response', _normalize_response)(result, duration_ms)
+        normalized: dict[str, Any] = _la_attr('_normalize_response', _normalize_response)(result, duration_ms)
+        return normalized
     except Exception as exc:
         return {'status_code': 0, 'headers': {}, 'set_cookies': [], 'body_preview': '', 'duration_ms': int((_la_attr('time', time).monotonic() - started) * 1000), 'error': f'{type(exc).__name__}: {exc}'}
 
@@ -331,10 +332,12 @@ def _canonical_body(body: str) -> str:
         return ''
     if stripped.startswith(('{', '[')):
         try:
-            return _la_attr('json', json).dumps(_la_attr('json', json).loads(stripped), sort_keys=True, ensure_ascii=False)
+            dumped: str = _la_attr('json', json).dumps(_la_attr('json', json).loads(stripped), sort_keys=True, ensure_ascii=False)
+            return dumped
         except ValueError:
             pass
-    return _la_attr('re', re).sub('\\s+', ' ', stripped)
+    collapsed: str = _la_attr('re', re).sub('\\s+', ' ', stripped)
+    return collapsed
 
 
 def _detect_horizontal_idor(*, path: str, user_a_resp: Mapping[str, Any], user_b_resp: Mapping[str, Any], user_a_id: str | int | None, user_a_username: str | None, user_b_id: str | int | None, target_is_user_a_id: bool) -> tuple[bool, str | None]:
@@ -376,12 +379,14 @@ _ROUTE_TOKEN_RE = re.compile(r"/[A-Za-z0-9._~:/{}-]+")
 def _body_sha256(body_preview: str) -> str:
     if not body_preview:
         return ''
-    return _la_attr('hashlib', hashlib).sha256(body_preview.encode('utf-8', errors='replace')).hexdigest()
+    digest: str = _la_attr('hashlib', hashlib).sha256(body_preview.encode('utf-8', errors='replace')).hexdigest()
+    return digest
 
 
 def _build_direct_pass_evidence(*, verdict: str, method: str, route_path: str, probed_path: str, evidence_step: Mapping[str, Any], counter_steps: Sequence[Mapping[str, Any]], reason: str) -> dict[str, Any]:
     baseline_step = counter_steps[0] if counter_steps else None
-    req_obj = evidence_step.get('request') if isinstance(evidence_step.get('request'), Mapping) else {}
+    raw_req = evidence_step.get('request')
+    req_obj: Mapping[str, Any] = raw_req if isinstance(raw_req, Mapping) else {}
     resp_body = str(evidence_step.get('body_preview') or '')
     baseline_body = str(baseline_step.get('body_preview') or '') if baseline_step else ''
     comparisons = [{'role': str(step.get('role') or ''), 'status_code': int(step.get('status_code', 0) or 0), 'body_sha256': _la_attr('_body_sha256', _body_sha256)(str(step.get('body_preview') or '')), 'guard_reason': step.get('guard_reason')} for step in counter_steps if isinstance(step, Mapping)]

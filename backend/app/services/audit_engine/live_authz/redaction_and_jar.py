@@ -317,7 +317,8 @@ def _redact_text(text: str, secret_values: Sequence[str]=()) -> str:
     out = _la_attr('_scrub_secret_literals', _scrub_secret_literals)(str(text), secret_values)
     out = _la_attr('_SENSITIVE_KV_TEXT_RE', _SENSITIVE_KV_TEXT_RE).sub(lambda m: m.group(0) if _la_attr('_ALREADY_REDACTED_VALUE_RE', _ALREADY_REDACTED_VALUE_RE).match(m.group(2)) else f"{m.group(1)}{_la_attr('_REDACTED', _REDACTED)}", out)
     out = _la_attr('_REDACTED_LEN_NORM_RE', _REDACTED_LEN_NORM_RE).sub(lambda m: f"{m.group('scheme')} {_la_attr('_REDACTED', _REDACTED)}" if m.group('scheme') else _la_attr('_REDACTED', _REDACTED), out)
-    return _la_attr('redact_secrets', redact_secrets)(out)
+    redacted: str = _la_attr('redact_secrets', redact_secrets)(out)
+    return redacted
 
 
 def _redact_cookie_header(value: str, *, is_set_cookie: bool=False) -> str:
@@ -397,10 +398,12 @@ def _redact_body_preview(body_preview: str, secret_values: Sequence[str]=()) -> 
         try:
             parsed = _la_attr('json', json).loads(stripped)
             redacted = _la_attr('_redact_obj', _redact_obj)(parsed, secret_values)
-            return _la_attr('_redact_text', _redact_text)(_la_attr('json', json).dumps(redacted, ensure_ascii=False), secret_values)[:_la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS)]
+            preview: str = _la_attr('_redact_text', _redact_text)(_la_attr('json', json).dumps(redacted, ensure_ascii=False), secret_values)[:_la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS)]
+            return preview
         except ValueError:
             pass
-    return _la_attr('_redact_text', _redact_text)(raw, secret_values)[:_la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS)]
+    fallback: str = _la_attr('_redact_text', _redact_text)(raw, secret_values)[:_la_attr('_MAX_BODY_PREVIEW_CHARS', _MAX_BODY_PREVIEW_CHARS)]
+    return fallback
 
 
 @dataclass
@@ -529,7 +532,7 @@ class MultiRoleSessionJar:
 
     def replay_login_recipes(self, stack: Any) -> MultiRoleSessionJar:
         """Replay recorded login recipes against a fresh stack, never reusing stale cookies."""
-        fresh_jar = _la_attr('MultiRoleSessionJar', MultiRoleSessionJar)()
+        fresh_jar: MultiRoleSessionJar = _la_attr('MultiRoleSessionJar', MultiRoleSessionJar)()
         for secret in self._extra_secrets:
             fresh_jar.add_redaction_secret(secret)
         for role, recipe in self._login_recipes.items():

@@ -260,7 +260,8 @@ class _SeedAccount:
 def _is_external_staging_stack(stack: Any) -> bool:
     if str(getattr(stack, 'mode', None) or '').strip().lower() == 'external_staging':
         return True
-    return _la_attr('_is_external_staging_transport', _is_external_staging_transport)(stack)
+    is_ext: bool = _la_attr('_is_external_staging_transport', _is_external_staging_transport)(stack)
+    return is_ext
 
 
 def _run_coro_sync(awaitable: Any) -> Any:
@@ -284,17 +285,22 @@ class LoopBoundStackAdapter:
 def _stack_probe_sync(stack: Any, method: str, path: str, *, headers: dict[str, str] | None=None, body: Any=None, timeout: float=8.0) -> dict[str, Any]:
     try:
         if hasattr(stack, '_probe_http_sync') and callable(stack._probe_http_sync):
-            return _la_attr('_normalize_response', _normalize_response)(stack._probe_http_sync(method, path, headers=headers, body=body, timeout=timeout), 0)
+            sync_resp: dict[str, Any] = _la_attr('_normalize_response', _normalize_response)(stack._probe_http_sync(method, path, headers=headers, body=body, timeout=timeout), 0)
+            return sync_resp
         if hasattr(stack, 'probe_http') and callable(stack.probe_http):
             res = stack.probe_http(method=method, path=path, headers=headers, body=body, timeout=timeout)
             if _la_attr('inspect', inspect).isawaitable(res):
                 res = _la_attr('_run_coro_sync', _run_coro_sync)(res)
-            return _la_attr('_normalize_response', _normalize_response)(res, 0) if isinstance(res, Mapping) or hasattr(res, 'status_code') else {'status_code': 0, 'headers': {}, 'set_cookies': [], 'body_preview': '', 'error': 'Invalid probe result'}
+            if isinstance(res, Mapping) or hasattr(res, 'status_code'):
+                probe_resp: dict[str, Any] = _la_attr('_normalize_response', _normalize_response)(res, 0)
+                return probe_resp
+            return {'status_code': 0, 'headers': {}, 'set_cookies': [], 'body_preview': '', 'error': 'Invalid probe result'}
         if hasattr(stack, 'request') and callable(stack.request):
             res = stack.request(method, path, headers=headers, json_body=body)
             if _la_attr('inspect', inspect).isawaitable(res):
                 res = _la_attr('_run_coro_sync', _run_coro_sync)(res)
-            return _la_attr('_normalize_response', _normalize_response)(res, 0)
+            req_resp: dict[str, Any] = _la_attr('_normalize_response', _normalize_response)(res, 0)
+            return req_resp
         return {'status_code': 0, 'headers': {}, 'set_cookies': [], 'body_preview': '', 'error': 'Stack provides no HTTP probe method'}
     except Exception as exc:
         return {'status_code': 0, 'headers': {}, 'set_cookies': [], 'body_preview': '', 'error': f'{type(exc).__name__}: {exc}'}
@@ -654,7 +660,7 @@ def _resolve_js_literal_expr(expr: str, str_consts: Mapping[str, str]) -> str | 
     branches = _la_attr('_split_js_fallback_branches', _split_js_fallback_branches)(cleaned)
     if len(branches) > 1:
         for branch in branches:
-            resolved = _la_attr('_resolve_js_literal_expr', _resolve_js_literal_expr)(branch, str_consts)
+            resolved: str | None = _la_attr('_resolve_js_literal_expr', _resolve_js_literal_expr)(branch, str_consts)
             if resolved:
                 return resolved
         return None
@@ -750,7 +756,8 @@ def _resolve_py_str(node: ast.AST, str_vars: Mapping[str, str], *, allow_hash_ca
         elif isinstance(node.func, _la_attr('ast', ast).Attribute):
             fn_name = node.func.attr.lower()
         if fn_name in _la_attr('_PY_HASH_CALL_NAMES', _PY_HASH_CALL_NAMES) and node.args:
-            return _la_attr('_resolve_py_str', _resolve_py_str)(node.args[0], str_vars, allow_hash_call=True)
+            py_str: str | None = _la_attr('_resolve_py_str', _resolve_py_str)(node.args[0], str_vars, allow_hash_call=True)
+            return py_str
     return None
 
 
@@ -772,7 +779,8 @@ def _account_from_py_pairs(pairs: Mapping[str, ast.AST], str_vars: Mapping[str, 
             admin_flag = node.value
             break
     role_hint, role_from_field = _la_attr('_classify_role_hint', _classify_role_hint)(role_val=role_val, admin_flag=admin_flag, username=username, email=email)
-    return _la_attr('_SeedAccount', _SeedAccount)(username=username, email=email, password=password, role_hint=role_hint, role_from_field=role_from_field, source_file=rel_path)
+    account: _SeedAccount = _la_attr('_SeedAccount', _SeedAccount)(username=username, email=email, password=password, role_hint=role_hint, role_from_field=role_from_field, source_file=rel_path)
+    return account
 
 
 def _parse_py_seed_accounts(content: str, rel_path: str) -> list[_SeedAccount]:
@@ -1299,7 +1307,7 @@ def _scan_java_session_header(project_root: Path | None) -> str | None:
             scanned += 1
             text = raw.decode('utf-8', errors='replace')
             for match in _la_attr('_JAVA_GET_HEADER_RE', _JAVA_GET_HEADER_RE).finditer(text):
-                hdr = match.group(1).strip()
+                hdr: str = match.group(1).strip()
                 if hdr.lower() not in _la_attr('_IGNORED_JAVA_HEADERS', _IGNORED_JAVA_HEADERS) and _la_attr('_SQL_SESSION_HEADER_NAME_RE', _SQL_SESSION_HEADER_NAME_RE).match(hdr):
                     return hdr
             if scanned >= _la_attr('_JAVA_FILTER_MAX_FILES', _JAVA_FILTER_MAX_FILES):

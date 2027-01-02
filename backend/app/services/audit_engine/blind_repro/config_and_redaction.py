@@ -596,6 +596,10 @@ class RoleCredentialSpec(BaseModel):
 
 
 
+def _default_trigger_severities() -> list[Literal["critical", "high", "medium", "low"]]:
+    return ["critical", "high", "medium"]
+
+
 class LiveVerificationConfig(BaseModel):
     """Configuration schema for Phase 4.5 and on-demand blind live reproduction."""
 
@@ -607,10 +611,10 @@ class LiveVerificationConfig(BaseModel):
     role_credentials: dict[str, RoleCredentialSpec] | None = None
     allow_private_staging: bool = False
     trigger_severities: list[Literal["critical", "high", "medium", "low"]] = Field(
-        default_factory=lambda: ["critical", "high", "medium"]
+        default_factory=_default_trigger_severities
     )
     allow_dependency_cache: bool = False
-    max_steps_per_finding: int = Field(6, ge=2, le=16)
+    max_steps_per_finding: int = Field(default=6, ge=2, le=16)
     enable_enrichment_retry: bool = True
 
     @field_validator("staging_credentials", mode="before")
@@ -869,7 +873,8 @@ def strip_live_verification_secrets(agent_config: dict[str, Any] | None) -> dict
             return [_clean(item) for item in obj]
         return obj
 
-    return _clean(deepcopy(agent_config))
+    cleaned: dict[str, Any] | None = _clean(deepcopy(agent_config))
+    return cleaned
 
 
 
@@ -1020,7 +1025,8 @@ def _redact_canary_hits(
         if not isinstance(hit, dict):
             continue
         matched_raw = bool(hit.get("token_matched")) or (
-            bool(canary_token)
+            canary_token is not None
+            and bool(canary_token)
             and canary_token in f"{hit.get('path') or ''}{hit.get('query') or ''}"
         )
         clean: dict[str, Any] = {}

@@ -350,7 +350,8 @@ def build_direct_pass_repro_result(
     transcript: list[dict[str, Any]] = []
     for idx, step in enumerate(raw_steps, 1):
         status_code = int(step.get("status_code") or 0)
-        req_obj = step.get("request") if isinstance(step.get("request"), Mapping) else {}
+        raw_req = step.get("request")
+        req_obj: Mapping[str, Any] = raw_req if isinstance(raw_req, Mapping) else {}
         step_method = str(req_obj.get("method") or step.get("method") or method_default).upper()
         step_path = str(
             req_obj.get("path") or step.get("probed_path") or step.get("path") or path_default

@@ -978,7 +978,7 @@ async def _run_single_blind_attempt(
                     timeout=10.0,
                     extra_secrets=effective_secrets,
                 )
-            req_record = {
+            req_record: dict[str, Any] = {
                 "method": method,
                 "path": path,
                 "headers": dict(req_headers or {}),
@@ -1010,7 +1010,7 @@ async def _run_single_blind_attempt(
                 },
                 ensure_ascii=False,
             )[:_MAX_BODY_PREVIEW_CHARS]
-            step_record = {
+            step_record: dict[str, Any] = {
                 "step": http_steps_used,
                 "tool": "blind_http_burst",
                 "request": req_record,
@@ -1132,7 +1132,7 @@ async def _run_single_blind_attempt(
                 if sec not in harvested_session_secrets:
                     harvested_session_secrets.append(sec)
 
-        req_record: dict[str, Any] = {
+        req_record = {
             "method": method,
             "path": path,
             "headers": dict(req_headers or {}),
@@ -1445,7 +1445,7 @@ async def run_blind_reproduction_for_finding(
     configured_roles = sorted(config.role_credentials.keys()) if config.role_credentials else []
     error_text = safe_summary if verdict == "env_error" else None
     return BlindReproResult(
-        verdict=verdict,  # type: ignore[arg-type]
+        verdict=verdict,
         mode=config.mode,
         target_origin=transport.base_url,
         attempts=attempts,
