@@ -343,13 +343,14 @@ def _scan_k8s_doc(
 
     # Keep RBAC findings strictly scoped to Role / ClusterRole documents
     if kind not in rbac_kinds:
+        doc_line_set = {ln for ln, _ in doc_lines}
         out[:] = [
             item
             for item in out
             if not (
                 item["file_path"] == rel_posix
                 and item["rule_id"] == "iac-k8s-rbac-wildcard"
-                and item["line"] in {ln for ln, _ in doc_lines}
+                and item["line"] in doc_line_set
             )
         ]
 

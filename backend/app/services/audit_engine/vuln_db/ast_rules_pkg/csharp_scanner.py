@@ -62,7 +62,21 @@ def _cs_psi_is_unsafe(psi_node: Node, src: bytes) -> bool:
     return False
 
 
-def _cs_xml_reader_hardened(obj_node: Node, src: bytes) -> bool:
+_CS_SCOPE_TYPES = frozenset(
+    {
+        "method_declaration",
+        "local_function_statement",
+        "constructor_declaration",
+        "compilation_unit",
+    }
+)
+
+
+def _cs_xml_reader_hardened(
+    obj_node: Node,
+    src: bytes,
+    scope_dtd: dict[tuple[int, str], tuple[bool, bool]] | None = None,
+) -> bool:
     walk = _ar_attr("_walk", _walk)
     node_text = _ar_attr("_node_text", _node_text)
 
@@ -95,15 +109,14 @@ def _cs_xml_reader_hardened(obj_node: Node, src: bytes) -> bool:
         return False
 
     scope = parent
-    while scope is not None and scope.type not in {
-        "method_declaration",
-        "local_function_statement",
-        "constructor_declaration",
-        "compilation_unit",
-    }:
+    while scope is not None and scope.type not in _CS_SCOPE_TYPES:
         scope = scope.parent
     if scope is None:
         return False
+
+    if scope_dtd is not None:
+        has_prohibit, has_parse = scope_dtd.get((scope.start_byte, var_name), (False, False))
+        return has_prohibit and not has_parse
 
     has_prohibit = False
     has_parse = False
@@ -157,6 +170,33 @@ def _scan_csharp(
     psi_unsafe_vars: set[str] = set()
     deser_vars: set[str] = set()
     deser_called_vars: set[str] = set()
+    scope_dtd: dict[tuple[int, str], tuple[bool, bool]] = {}
+
+    dfs_stack: list[tuple[Node, tuple[int, ...]]] = [(root, ())]
+    while dfs_stack:
+        cur, scopes = dfs_stack.pop()
+        next_scopes = (*scopes, cur.start_byte) if cur.type in _CS_SCOPE_TYPES else scopes
+        if cur.type == "assignment_expression" and next_scopes:
+            lhs = cur.child_by_field_name("left")
+            rhs = cur.child_by_field_name("right")
+            if lhs and rhs and lhs.type == "member_access_expression":
+                expr_n = lhs.child_by_field_name("expression")
+                name_n = lhs.child_by_field_name("name")
+                if expr_n and name_n and node_text(name_n, src).strip() == "DtdProcessing":
+                    v_name = node_text(expr_n, src).strip()
+                    rhs_txt = node_text(rhs, src).strip()
+                    is_prohibit = rhs_txt.endswith("DtdProcessing.Prohibit")
+                    is_parse = rhs_txt.endswith("DtdProcessing.Parse")
+                    if is_prohibit or is_parse:
+                        for sb in next_scopes[-4:]:
+                            prev_p, prev_x = scope_dtd.get((sb, v_name), (False, False))
+                            scope_dtd[(sb, v_name)] = (
+                                prev_p or is_prohibit,
+                                prev_x or is_parse,
+                            )
+        children = cur.named_children
+        for idx in range(len(children) - 1, -1, -1):
+            dfs_stack.append((children[idx], next_scopes))
 
     for node in walk(root):
         if node.type == "parameter":
@@ -378,7 +418,11 @@ def _scan_csharp(
                 )
 
             # 4. XmlTextReader without DtdProcessing.Prohibit
-            elif type_leaf == "XmlTextReader" and not cs_xml_reader_hardened(node, src):
+            elif type_leaf == "XmlTextReader" and not (
+                cs_xml_reader_hardened(node, src, scope_dtd)
+                if cs_xml_reader_hardened is _cs_xml_reader_hardened
+                else cs_xml_reader_hardened(node, src)
+            ):
                 emit(
                     out,
                     seen,

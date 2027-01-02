@@ -56,10 +56,14 @@ _SENSITIVE_PORTS: frozenset[int] = frozenset(
 
 def _safe_rel_path(raw: str, root: Path) -> str:
     text = str(raw or "").replace("\\", "/").strip()
-    if not text or "\x00" in text:
+    if not text or "\x00" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
         return ""
+    try:
+        root_resolved = str(root.resolve(strict=False)).replace("\\", "/").rstrip("/")
+    except (OSError, UnicodeError, ValueError):
+        root_resolved = ""
     for prefix in (
-        str(root.resolve(strict=False)).replace("\\", "/").rstrip("/"),
+        root_resolved,
         str(root).replace("\\", "/").rstrip("/"),
     ):
         if prefix and text.startswith(prefix + "/"):

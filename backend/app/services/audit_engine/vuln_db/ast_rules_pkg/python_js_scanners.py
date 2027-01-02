@@ -416,15 +416,25 @@ def _scan_js_ts(
             named = node.named_children
             if len(named) >= 2 and node_text(named[0], src) == "dangerouslySetInnerHTML":
                 value_node = named[1]
-                # Look for __html property value inside object literal
+                # Look for __html property value inside object literal without descending into nested JSX.
                 html_val: Node | None = None
-                for sub in walk(value_node):
+                stack = [value_node]
+                while stack:
+                    sub = stack.pop()
                     if sub.type == "pair":
                         k = sub.child_by_field_name("key")
                         v = sub.child_by_field_name("value")
                         if k and v and strip_quotes(node_text(k, src)) == "__html":
                             html_val = v
                             break
+                    if sub.type not in {
+                        "jsx_element",
+                        "jsx_self_closing_element",
+                        "jsx_fragment",
+                    }:
+                        children = sub.named_children
+                        for idx in range(len(children) - 1, -1, -1):
+                            stack.append(children[idx])
                 if (
                     html_val is not None
                     and not is_const_expr(html_val, lang)

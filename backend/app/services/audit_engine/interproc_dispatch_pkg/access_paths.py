@@ -76,22 +76,28 @@ def _tokenize_access_chain(raw: str) -> list[str] | None:
     text = raw.strip()
     if not text:
         return None
-    # Strip outer parens and leading C/Rust borrow/deref operators.
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        balanced = True
-        for i, ch in enumerate(text):
+    # Strip outer balanced parens in O(n) and leading C/Rust borrow/deref operators.
+    if text.startswith("(") and text.endswith(")"):
+        open_stack: list[int] = []
+        pairs: dict[int, int] = {}
+        for idx, ch in enumerate(text):
             if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i < len(text) - 1:
-                    balanced = False
-                    break
-        if balanced and depth == 0:
-            text = text[1:-1].strip()
-        else:
-            break
+                open_stack.append(idx)
+            elif ch == ")" and open_stack:
+                pairs[idx] = open_stack.pop()
+        left = 0
+        right = len(text) - 1
+        while left < right:
+            while left < right and text[left].isspace():
+                left += 1
+            while right > left and text[right].isspace():
+                right -= 1
+            if text[left] == "(" and text[right] == ")" and pairs.get(right) == left:
+                left += 1
+                right -= 1
+            else:
+                break
+        text = text[left : right + 1].strip()
     text = text.lstrip("*&").strip()
     if not text:
         return None

@@ -164,9 +164,11 @@ async def probe_grpc_reflection_live(
 ) -> dict[str, Any]:
     """Probe a gRPC endpoint for plaintext transport, reflection, and unauth listing."""
     clean_host = (host or "").strip()
-    if not clean_host or any(ch.isspace() or ch in "\x00/" for ch in clean_host):
+    if not clean_host or any(
+        ch.isspace() or ch in "\x00/" or 0xD800 <= ord(ch) <= 0xDFFF for ch in clean_host
+    ):
         raise ValueError("Invalid gRPC host")
-    if not (1 <= int(port) <= 65535):
+    if isinstance(port, bool) or not (1 <= int(port) <= 65535):
         raise ValueError("Invalid gRPC port")
     port = int(port)
 

@@ -7,7 +7,7 @@ from typing import Any
 
 from . import _ac_attr
 from .assets import _normalize_route_prefix, extract_shared_assets
-from .models import _norm_path, _norm_severity, _PreparedFinding
+from .models import _norm_path, _norm_severity, _PreparedFinding, _safe_int
 from .primitives import _classify_cve_primitive
 
 _RECON_ANOMALY_KINDS = frozenset({"sibling_missing_authz", "horizontal_idor_candidate"})
@@ -20,7 +20,7 @@ def _parse_evidence_ref(raw_ref: Any) -> tuple[str | None, int | None]:
         return None, None
     if ":" in text:
         maybe_path, maybe_line = text.rsplit(":", 1)
-        if maybe_line.isdigit():
+        if maybe_line.isascii() and maybe_line.isdigit():
             return norm_path_fn(maybe_path), int(maybe_line)
     return norm_path_fn(text), None
 
@@ -32,11 +32,14 @@ def _build_effective_route_matrix(
     if recon_model is None:
         return route_matrix
     norm_path_fn: Callable[[str | None], str | None] = _ac_attr("_norm_path", _norm_path)
-    merged: list[dict[str, Any]] = list(route_matrix or ())
+    merged: list[dict[str, Any]] = [dict(r) for r in (route_matrix or ()) if isinstance(r, Mapping)]
     seen: set[tuple[str, int, str]] = {
-        (norm_path_fn(r.get("file_path")) or "", int(r.get("line") or 0), str(r.get("path") or ""))
+        (
+            norm_path_fn(r.get("file_path")) or "",
+            _safe_int(r.get("line"), 0) or 0,
+            str(r.get("path") or ""),
+        )
         for r in merged
-        if isinstance(r, Mapping)
     }
 
     def _add_route(fp: Any, line: Any, path: Any, symbol: Any = "") -> None:
@@ -44,7 +47,7 @@ def _build_effective_route_matrix(
         clean_path = str(path or "").strip()
         if not norm_fp or not clean_path.startswith("/"):
             return
-        ln = int(line or 0)
+        ln = _safe_int(line, 0) or 0
         key = (norm_fp, ln, clean_path)
         if key in seen:
             return
@@ -170,7 +173,7 @@ def _prepare_recon_nodes(
         fp = norm_path_fn(raw_anom.get("file_path"))
         if not fp:
             continue
-        ln = int(raw_anom["line"]) if raw_anom.get("line") is not None else None
+        ln = _safe_int(raw_anom.get("line"))
         aid = str(raw_anom.get("anomaly_id") or f"bla-{idx:03d}").strip()
         fid = f"recon:{aid}"
         if fid in seen_ids:

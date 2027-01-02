@@ -249,9 +249,13 @@ def _scan_rust(
     rs_sqlx_calls = _ar_attr("_RS_SQLX_CALLS", _RS_SQLX_CALLS)
 
     dyn_vars = collect_dynamic_vars(root, "rust", src)
+    unsafe_end = -1
     # 1. Inspect unsafe blocks for transmute / from_raw_parts / raw pointer deref
     for node in walk(root):
         if node.type == "unsafe_block":
+            if node.start_byte < unsafe_end:
+                continue
+            unsafe_end = node.end_byte
             for inner in walk(node):
                 line = inner.start_point.row + 1
                 if inner.type == "call_expression":

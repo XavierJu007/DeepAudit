@@ -90,23 +90,32 @@ def _evidence_steps(raw: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _safe_int(value: Any, default: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _evidence_refs(finding: Mapping[str, Any], steps: list[dict[str, Any]]) -> tuple[str, ...]:
     norm_path_fn: Callable[[str | None], str | None] = _ac_attr("_norm_path", _norm_path)
     refs: list[str] = []
     seen: set[str] = set()
     for step in steps:
         fp = norm_path_fn(step.get("file_path"))
-        ln = step.get("line_start")
+        ln = _safe_int(step.get("line_start"))
         if fp and ln is not None:
-            ref = f"{fp}:{int(ln)}"
+            ref = f"{fp}:{ln}"
             if ref not in seen:
                 seen.add(ref)
                 refs.append(ref)
     if not refs:
         fp = norm_path_fn(finding.get("file_path"))
-        ln = finding.get("line_start")
+        ln = _safe_int(finding.get("line_start"))
         if fp:
-            refs.append(f"{fp}:{int(ln)}" if ln is not None else fp)
+            refs.append(f"{fp}:{ln}" if ln is not None else fp)
     return tuple(refs)
 
 
@@ -178,5 +187,6 @@ __all__ = [
     "_norm_path",
     "_norm_severity",
     "_normalize_cwe",
+    "_safe_int",
     "is_chain_live_confirmed",
 ]

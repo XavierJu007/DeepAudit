@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -91,9 +92,11 @@ def extract_closure_hops(
             }
         )
 
-    def _walk(node: Node, is_root_fn: bool = False) -> None:
+    stack_dfs: list[tuple[Node, bool]] = [(root, True)]
+    while stack_dfs:
+        node, is_root_fn = stack_dfs.pop()
         if node.type in comment_types:
-            return
+            continue
         ntype = node.type
         if lang == "python":
             if ntype == "lambda":
@@ -160,10 +163,10 @@ def extract_closure_hops(
                 lparams = _closure_params(node)
                 _emit("php_closure", node, _captured_in(node.child_by_field_name("body"), lparams))
 
-        for child in node.named_children:
-            _walk(child, is_root_fn=False)
+        children = node.named_children
+        for idx in range(len(children) - 1, -1, -1):
+            stack_dfs.append((children[idx], False))
 
-    _walk(root, is_root_fn=True)
     return hops
 
 
@@ -174,9 +177,9 @@ def _iter_param_idents(params_node: Node, lang: str) -> list[str]:
     idents: list[str] = []
     if params_node.type in {"identifier", "simple_identifier", "variable_name"}:
         return [node_text_fn(params_node).strip()]
-    stack = [params_node]
-    while stack:
-        cur = stack.pop(0)
+    queue: deque[Node] = deque([params_node])
+    while queue:
+        cur = queue.popleft()
         if cur.type in comment_types:
             continue
         if cur.type == "type_annotation":
@@ -197,9 +200,9 @@ def _iter_param_idents(params_node: Node, lang: str) -> list[str]:
             "parameter_declaration",
             "simple_parameter",
         }:
-            stack.append(name_node)
+            queue.append(name_node)
             continue
-        stack.extend(cur.named_children)
+        queue.extend(cur.named_children)
     return idents
 
 

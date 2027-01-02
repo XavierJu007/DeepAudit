@@ -92,10 +92,25 @@ def _parse_go_source(
             collector.field_types[(sname, fm.group(1))] = _strip_generic(fm.group(2))
 
 
+def _preceding_annos(src: str, pos: int) -> str:
+    start = max(0, pos - 512)
+    chunk = src[start:pos]
+    depth = 0
+    for i in range(len(chunk) - 1, -1, -1):
+        ch = chunk[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in {";", "}", "{"}:
+            return chunk[i + 1 :]
+    return chunk
+
+
 def _parse_java_source(collector: _DispatchCollector, rel: str, lang: str, src: str) -> None:
     for m in _JAVA_CLASS_DECL_RE.finditer(src):
         annos, kind, cname, ext, impls = (
-            m.group(1),
+            m.group(1) or _preceding_annos(src, m.start()),
             m.group(2),
             m.group(3),
             m.group(4),
@@ -120,22 +135,23 @@ def _parse_java_source(collector: _DispatchCollector, rel: str, lang: str, src: 
                 collector.field_types[(cname, fm.group(2))] = fm.group(1)
             for fm in _JAVA_FIELD_DECL_RE.finditer(body):
                 collector.field_types.setdefault((cname, fm.group(2)), fm.group(1))
-            ctor_re = re.compile(rf"\b{re.escape(cname)}\s*\(([^)]*)\)\s*\{{")
-            for cm in ctor_re.finditer(body):
-                cparams = _parse_typed_params(cm.group(1), lang)
-                cbody = _extract_brace_block(body, cm.end() - 1)
-                for pname, ptype in cparams.items():
-                    collector.param_types[(rel, cname, pname)] = ptype
-                for am in _CS_FIELD_ASSIGN_RE.finditer(cbody):
-                    f_name, p_name = am.group(1), am.group(2)
-                    if p_name in cparams:
-                        collector.field_types[(cname, f_name)] = cparams[p_name]
+            if "(" in body and cname in body:
+                ctor_re = re.compile(rf"\b{re.escape(cname)}\s*\(([^)]*)\)\s*\{{")
+                for cm in ctor_re.finditer(body):
+                    cparams = _parse_typed_params(cm.group(1), lang)
+                    cbody = _extract_brace_block(body, cm.end() - 1)
+                    for pname, ptype in cparams.items():
+                        collector.param_types[(rel, cname, pname)] = ptype
+                    for am in _CS_FIELD_ASSIGN_RE.finditer(cbody):
+                        f_name, p_name = am.group(1), am.group(2)
+                        if p_name in cparams:
+                            collector.field_types[(cname, f_name)] = cparams[p_name]
 
 
 def _parse_ts_source(collector: _DispatchCollector, rel: str, src: str) -> None:
     for m in _TS_CLASS_DECL_RE.finditer(src):
         annos, kind, cname, ext, impls = (
-            m.group(1),
+            m.group(1) or _preceding_annos(src, m.start()),
             m.group(2),
             m.group(3),
             m.group(4),
@@ -209,16 +225,17 @@ def _parse_csharp_source(collector: _DispatchCollector, rel: str, src: str) -> N
             body = _extract_brace_block(src, brace_pos)
             for fm in _CS_FIELD_DECL_RE.finditer(body):
                 collector.field_types.setdefault((cname, fm.group(2)), fm.group(1))
-            ctor_re = re.compile(rf"\b{re.escape(cname)}\s*\(([^)]*)\)\s*\{{")
-            for cm in ctor_re.finditer(body):
-                cparams = _parse_typed_params(cm.group(1), "csharp")
-                cbody = _extract_brace_block(body, cm.end() - 1)
-                for pname, ptype in cparams.items():
-                    collector.param_types[(rel, cname, pname)] = ptype
-                for am in _CS_FIELD_ASSIGN_RE.finditer(cbody):
-                    f_name, p_name = am.group(1), am.group(2)
-                    if p_name in cparams:
-                        collector.field_types[(cname, f_name)] = cparams[p_name]
+            if "(" in body and cname in body:
+                ctor_re = re.compile(rf"\b{re.escape(cname)}\s*\(([^)]*)\)\s*\{{")
+                for cm in ctor_re.finditer(body):
+                    cparams = _parse_typed_params(cm.group(1), "csharp")
+                    cbody = _extract_brace_block(body, cm.end() - 1)
+                    for pname, ptype in cparams.items():
+                        collector.param_types[(rel, cname, pname)] = ptype
+                    for am in _CS_FIELD_ASSIGN_RE.finditer(cbody):
+                        f_name, p_name = am.group(1), am.group(2)
+                        if p_name in cparams:
+                            collector.field_types[(cname, f_name)] = cparams[p_name]
     for m in _CS_DI_GENERIC_RE.finditer(src):
         collector._register_impl(
             _strip_generic(m.group(1)),

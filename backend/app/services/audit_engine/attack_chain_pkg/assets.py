@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from . import _ac_attr
-from .models import _evidence_steps, _norm_path
+from .models import _evidence_steps, _norm_path, _safe_int
 
 _SQL_TABLE_RE = re.compile(
     r"\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]{2,})[`\"'\]]?",
@@ -378,14 +378,14 @@ def _extract_route_prefixes(
         primary_file = norm_path_fn(finding.get("file_path"))
         if primary_file:
             f_files.add(primary_file)
-            if finding.get("line_start"):
-                f_lines_by_file.setdefault(primary_file, set()).add(int(finding["line_start"]))
+            if (p_ln := _safe_int(finding.get("line_start"))) is not None and p_ln != 0:
+                f_lines_by_file.setdefault(primary_file, set()).add(p_ln)
         for step in steps:
             sp = norm_path_fn(step.get("file_path"))
             if sp:
                 f_files.add(sp)
-                if step.get("line_start"):
-                    f_lines_by_file.setdefault(sp, set()).add(int(step["line_start"]))
+                if (s_ln := _safe_int(step.get("line_start"))) is not None and s_ln != 0:
+                    f_lines_by_file.setdefault(sp, set()).add(s_ln)
         f_symbols = {
             str(s).strip().lower()
             for s in (
@@ -394,11 +394,14 @@ def _extract_route_prefixes(
             )
             if s
         }
-        for route in route_matrix:
+        raw_routes: Iterable[Any] = route_matrix
+        for route in raw_routes:
+            if not isinstance(route, Mapping):
+                continue
             r_file = norm_path_fn(route.get("file_path"))
             if not r_file or r_file not in f_files:
                 continue
-            r_line = int(route.get("line") or 0)
+            r_line = _safe_int(route.get("line"), 0) or 0
             r_handler = str(route.get("handler") or route.get("symbol") or "").strip().lower()
             lines = f_lines_by_file.get(r_file, set())
             line_near = any(abs(r_line - ln) <= 15 for ln in lines) if (r_line and lines) else False

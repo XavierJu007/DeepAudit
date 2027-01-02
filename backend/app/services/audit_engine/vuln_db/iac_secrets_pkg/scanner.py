@@ -55,8 +55,11 @@ def scan_iac_and_secrets(
     max_findings: int = 80,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Scan repository files for IaC misconfigurations and hardcoded secrets (always redacted)."""
-    root = Path(project_root).resolve(strict=False)
-    if not root.is_dir():
+    try:
+        root = Path(project_root).resolve(strict=False)
+        if not root.is_dir():
+            return [], []
+    except (OSError, UnicodeError, ValueError):
         return [], []
     bound = max(1, max_findings)
 
@@ -92,15 +95,12 @@ def scan_iac_and_secrets(
         candidate = root / rel_posix
         try:
             resolved = candidate.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved.is_relative_to(root) or not resolved.is_file():
-            continue
-        try:
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                continue
             if resolved.stat().st_size > max_file_bytes:
                 continue
             raw_bytes = resolved.read_bytes()
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             continue
         if b"\x00" in raw_bytes[:4096]:
             continue

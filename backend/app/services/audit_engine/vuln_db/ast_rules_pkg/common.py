@@ -98,43 +98,64 @@ def _cs_unwrap_args(args_node: Node | None) -> list[Node]:
 
 
 def _is_plain_string_literal(node: Node, lang: str) -> bool:
-    ntype = node.type
-    if ntype in {"parenthesized_expression", "argument", "value_argument"}:
-        named = node.named_children
-        return len(named) == 1 and _is_plain_string_literal(named[0], lang)
-    if ntype == "concatenated_string":
-        return all(_is_plain_string_literal(c, lang) for c in node.named_children)
-    if ntype in _STRING_NODE_TYPES:
-        for child in node.named_children:
-            if child.type in _INTERP_CHILD_TYPES:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        ntype = cur.type
+        if ntype in {"parenthesized_expression", "argument", "value_argument"}:
+            named = cur.named_children
+            if len(named) != 1:
                 return False
-            if lang == "php" and ntype == "encapsed_string":
-                if child.type not in {"string_content", "escape_sequence"}:
+            stack.append(named[0])
+        elif ntype == "concatenated_string":
+            stack.extend(cur.named_children)
+        elif ntype in _STRING_NODE_TYPES:
+            for child in cur.named_children:
+                if child.type in _INTERP_CHILD_TYPES:
                     return False
-        return True
-    return False
+                if lang == "php" and ntype == "encapsed_string":
+                    if child.type not in {"string_content", "escape_sequence"}:
+                        return False
+        else:
+            return False
+    return True
 
 
 def _is_const_expr(node: Node, lang: str) -> bool:
-    ntype = node.type
-    if ntype in _SIMPLE_CONST_TYPES:
-        return True
-    if ntype in {"parenthesized_expression", "argument", "value_argument", "reference_expression"}:
-        named = node.named_children
-        return len(named) == 1 and _is_const_expr(named[0], lang)
-    if ntype in _STRING_NODE_TYPES or ntype == "concatenated_string":
-        return _is_plain_string_literal(node, lang)
-    if ntype in {"list", "tuple", "array", "array_creation_expression"}:
-        return all(_is_const_expr(c, lang) for c in node.named_children)
-    if ntype in {"binary_operator", "binary_expression", "additive_expression", "binary"}:
-        if len(node.named_children) < 2:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        ntype = cur.type
+        if ntype in _SIMPLE_CONST_TYPES:
+            continue
+        if ntype in {
+            "parenthesized_expression",
+            "argument",
+            "value_argument",
+            "reference_expression",
+        }:
+            named = cur.named_children
+            if len(named) != 1:
+                return False
+            stack.append(named[0])
+        elif ntype in _STRING_NODE_TYPES or ntype == "concatenated_string":
+            if not _is_plain_string_literal(cur, lang):
+                return False
+        elif ntype in {"list", "tuple", "array", "array_creation_expression"}:
+            stack.extend(cur.named_children)
+        elif ntype in {"binary_operator", "binary_expression", "additive_expression", "binary"}:
+            if len(cur.named_children) < 2:
+                return False
+            stack.extend(cur.named_children)
+        elif ntype in {"unary_operator", "unary_expression"} and len(cur.named_children) == 1:
+            stack.append(cur.named_children[0])
+        elif (
+            lang in {"javascript", "typescript"} and ntype == "as_expression" and cur.named_children
+        ):
+            stack.append(cur.named_children[0])
+        else:
             return False
-        return all(_is_const_expr(c, lang) for c in node.named_children)
-    if ntype in {"unary_operator", "unary_expression"} and len(node.named_children) == 1:
-        return _is_const_expr(node.named_children[0], lang)
-    if lang in {"javascript", "typescript"} and ntype == "as_expression" and node.named_children:
-        return _is_const_expr(node.named_children[0], lang)
-    return False
+    return True
 
 
 def _walk(root: Node) -> Iterator[Node]:
@@ -164,8 +185,8 @@ def _is_dynamic_format_call(node: Node, lang: str, src: bytes) -> bool:
             args = [c for c in args_node.named_children if c.type != "comment"]
             return len(args) > 1 or any(not _is_const_expr(a, lang) for a in args)
     if lang == "rust":
-        if node.type == "reference_expression" and len(node.named_children) == 1:
-            return _is_dynamic_format_call(node.named_children[0], lang, src)
+        while node.type == "reference_expression" and len(node.named_children) == 1:
+            node = node.named_children[0]
         if node.type == "macro_invocation":
             macro = node.child_by_field_name("macro")
             if macro and _node_text(macro, src) in {"format", "std::format"}:
@@ -228,28 +249,40 @@ def _is_dynamic_format_call(node: Node, lang: str, src: bytes) -> bool:
 
 def _is_dynamic_string_expr(node: Node, lang: str, src: bytes, dynamic_vars: set[str]) -> bool:
     """Return True if an expression builds a string dynamically from non-constant inputs."""
-    ntype = node.type
-    if ntype in {
-        "parenthesized_expression",
-        "argument",
-        "value_argument",
-        "reference_expression",
-    }:
-        named = node.named_children
-        return len(named) == 1 and _is_dynamic_string_expr(named[0], lang, src, dynamic_vars)
-    if lang in {"javascript", "typescript"} and ntype in {"as_expression", "non_null_expression"}:
-        named = node.named_children
-        return bool(named) and _is_dynamic_string_expr(named[0], lang, src, dynamic_vars)
+    cur = node
+    while True:
+        ntype = cur.type
+        if ntype in {
+            "parenthesized_expression",
+            "argument",
+            "value_argument",
+            "reference_expression",
+        }:
+            named = cur.named_children
+            if len(named) != 1:
+                return False
+            cur = named[0]
+            continue
+        if lang in {"javascript", "typescript"} and ntype in {
+            "as_expression",
+            "non_null_expression",
+        }:
+            named = cur.named_children
+            if not named:
+                return False
+            cur = named[0]
+            continue
+        break
     if ntype in {"identifier", "simple_identifier", "variable_name"}:
-        return _node_text(node, src) in dynamic_vars
+        return _node_text(cur, src) in dynamic_vars
     if ntype in _STRING_NODE_TYPES:
-        return not _is_plain_string_literal(node, lang)
+        return not _is_plain_string_literal(cur, lang)
     if ntype in {"binary_operator", "binary_expression", "additive_expression", "binary"}:
-        return not _is_const_expr(node, lang)
-    if _is_dynamic_format_call(node, lang, src):
+        return not _is_const_expr(cur, lang)
+    if _is_dynamic_format_call(cur, lang, src):
         return True
     if lang == "python" and ntype == "concatenated_string":
-        return any(not _is_plain_string_literal(c, lang) for c in node.named_children)
+        return any(not _is_plain_string_literal(c, lang) for c in cur.named_children)
     return False
 
 

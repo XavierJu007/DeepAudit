@@ -155,6 +155,7 @@ def _scan_wheel_archive(path: Path, rel_path: str) -> tuple[list[dict[str, Any]]
     findings: list[dict[str, Any]] = []
     skipped = 0
     total_read = 0
+    aborted_streams = 0
     try:
         with open_nofollow(path) as fh, zipfile.ZipFile(fh, "r") as zf:
             infos = zf.infolist()
@@ -183,6 +184,10 @@ def _scan_wheel_archive(path: Path, rel_path: str) -> tuple[list[dict[str, Any]]
                 payload = read_zip_entry(zf, info, remaining)
                 if payload is None:
                     skipped += 1
+                    if info.file_size <= remaining:
+                        aborted_streams += 1
+                        if aborted_streams >= 16:
+                            break
                     continue
                 total_read += len(payload)
 
@@ -287,6 +292,15 @@ def _scan_wheel_archive(path: Path, rel_path: str) -> tuple[list[dict[str, Any]]
                                     line_start=line_no,
                                 )
                             )
-    except (OSError, zipfile.BadZipFile, zlib.error, RuntimeError):
+    except (
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        RuntimeError,
+        EOFError,
+        struct.error,
+        ValueError,
+        OverflowError,
+    ):
         return findings, skipped + 1
     return findings, skipped

@@ -141,10 +141,11 @@ def _parse_jsonrpc_lines(raw_text: str) -> dict[int, dict[str, Any]]:
             continue
         try:
             obj = json.loads(s)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("id"), int):
-            responses[obj["id"]] = obj
+        req_id = obj.get("id") if isinstance(obj, dict) else None
+        if isinstance(req_id, int) and not isinstance(req_id, bool):
+            responses[req_id] = obj
     return responses
 
 
@@ -343,7 +344,6 @@ async def probe_mcp_sandbox_live(
     cmd = _validate_entry_cmd(entry_cmd)
     if transport_mode not in {"stdio", "sse", "streamable-http"}:
         raise ValueError(f"Unsupported MCP transport_mode: {transport_mode}")
-    root = Path(project_root).resolve()
     verdict: dict[str, Any] = {
         "transport_mode": transport_mode,
         "image": image,
@@ -356,7 +356,12 @@ async def probe_mcp_sandbox_live(
         "stderr_preview": "",
         "error": None,
     }
-    if not root.is_dir():
+    try:
+        root = Path(project_root).resolve()
+        if not root.is_dir():
+            verdict["error"] = "project_root is not an existing directory"
+            return verdict
+    except (OSError, UnicodeError, ValueError):
         verdict["error"] = "project_root is not an existing directory"
         return verdict
 
@@ -369,10 +374,18 @@ async def probe_mcp_sandbox_live(
             responses = _parse_jsonrpc_lines(raw_res)
         elif isinstance(raw_res, list):
             for item in raw_res:
-                if isinstance(item, dict) and isinstance(item.get("id"), int):
-                    responses[item["id"]] = item
+                if isinstance(item, dict):
+                    req_id = item.get("id")
+                    if isinstance(req_id, int) and not isinstance(req_id, bool):
+                        responses[req_id] = item
         elif isinstance(raw_res, dict):
-            responses = {int(k): v for k, v in raw_res.items() if isinstance(v, dict)}
+            for k, v in raw_res.items():
+                if not isinstance(v, dict) or isinstance(k, bool):
+                    continue
+                try:
+                    responses[int(k)] = v
+                except (TypeError, ValueError):
+                    continue
     elif not allow_docker:
         verdict["error"] = "Docker execution disabled (allow_docker=False)"
         return verdict

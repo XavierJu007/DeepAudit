@@ -22,6 +22,7 @@ from .models import (
     _norm_path,
     _norm_severity,
     _PreparedFinding,
+    _safe_int,
 )
 from .narrative import _build_chain_text, _compute_composite_severity
 from .primitives import classify_capability_primitive
@@ -113,8 +114,8 @@ def compose_attack_chains(
                 primitive=primitive,
                 severity=norm_severity_fn(data.get("severity")),
                 file_path=fp,
-                line_start=int(data["line_start"]) if data.get("line_start") is not None else None,
-                line_end=int(data["line_end"]) if data.get("line_end") is not None else None,
+                line_start=_safe_int(data.get("line_start")),
+                line_end=_safe_int(data.get("line_end")),
                 hard_gate_passed=bool(data.get("hard_gate_passed")),
                 dynamically_confirmed=(
                     tier in dynamic_tiers and v_status in {"confirmed", "live_confirmed"}
@@ -155,11 +156,31 @@ def compose_attack_chains(
                 if not shared:
                     continue
             outgoing[src.finding_id].append((dst, shared))
+        if len(nodes) > 48:
+            per_prim_cap = max(max_chains, 12)
+            if len(outgoing[src.finding_id]) > per_prim_cap:
+                by_prim: dict[str, list[tuple[_PreparedFinding, frozenset[str]]]] = {}
+                for dst, shared in outgoing[src.finding_id]:
+                    by_prim.setdefault(dst.primitive, []).append((dst, shared))
+                capped_edges: list[tuple[_PreparedFinding, frozenset[str]]] = []
+                for edges in by_prim.values():
+                    edges.sort(
+                        key=lambda e: (
+                            -int(bool(e[1])),
+                            -int(e[0].dynamically_confirmed),
+                            -int(e[0].hard_gate_passed),
+                            -severity_rank[e[0].severity],
+                            -len(e[1]),
+                            e[0].finding_id,
+                        )
+                    )
+                    capped_edges.extend(edges[:per_prim_cap])
+                outgoing[src.finding_id] = capped_edges
 
     def _evaluate(
         chain_nodes: tuple[_PreparedFinding, ...],
         pair_shared: tuple[frozenset[str], ...],
-    ) -> tuple[str, list[str], list[tuple[_PreparedFinding, _PreparedFinding]], list[str]]:
+    ) -> tuple[str, frozenset[str], list[tuple[_PreparedFinding, _PreparedFinding]], list[str]]:
         all_linked = all(bool(s) for s in pair_shared)
         unlinked = [
             (chain_nodes[i], chain_nodes[i + 1])
@@ -206,7 +227,9 @@ def compose_attack_chains(
                     for n in chain_nodes
                     if n.source_kind == "finding" and not n.hard_gate_passed
                 ]
-        merged_shared = sorted(set().union(*pair_shared)) if pair_shared else []
+        merged_shared: frozenset[str] = (
+            frozenset().union(*pair_shared) if pair_shared else frozenset()
+        )
         return confidence, merged_shared, unlinked, ungrounded
 
     # Collect 2-hop and 3-hop candidate tuples.
@@ -236,7 +259,7 @@ def compose_attack_chains(
 
     # Evaluate 3-hop chains first so strictly subsumed 2-hop sub-chains can be suppressed.
     evaluated_3hop: list[
-        tuple[tuple[_PreparedFinding, ...], str, str, list[str], list[Any], list[str]]
+        tuple[tuple[_PreparedFinding, ...], str, str, frozenset[str], list[Any], list[str]]
     ] = []
     subsumed_2hop: dict[tuple[str, str], int] = {}
     for triple, pairs in raw_3hop:
@@ -255,7 +278,7 @@ def compose_attack_chains(
                 subsumed_2hop[pair_ids] = rank
 
     evaluated_all: list[
-        tuple[tuple[_PreparedFinding, ...], str, str, list[str], list[Any], list[str]]
+        tuple[tuple[_PreparedFinding, ...], str, str, frozenset[str], list[Any], list[str]]
     ] = list(evaluated_3hop)
     for pair_nodes, pair_sets in raw_2hop:
         conf, eval_shared, unlinked, ungrounded = _evaluate(pair_nodes, pair_sets)
@@ -269,15 +292,26 @@ def compose_attack_chains(
             continue
         evaluated_all.append((pair_nodes, conf, comp_sev, eval_shared, unlinked, ungrounded))
 
-    built: list[dict[str, Any]] = []
-    for (
+    evaluated_all.sort(
+        key=lambda item: (
+            -confidence_rank[item[1]],
+            -severity_rank[item[2]],
+            -len(item[0]),
+            -len(item[3]),
+            tuple(n.finding_id for n in item[0]),
+        )
+    )
+
+    top: list[dict[str, Any]] = []
+    for idx, (
         chain_nodes,
         conf,
         comp_sev,
-        shared_assets,
+        shared_set,
         unlinked_pairs,
         ungrounded_ids,
-    ) in evaluated_all:
+    ) in enumerate(evaluated_all[:max_chains], 1):
+        shared_assets = sorted(shared_set)
         title, narrative, assumptions = build_text_fn(
             chain_nodes,
             conf,
@@ -286,9 +320,9 @@ def compose_attack_chains(
             ungrounded_ids,
             zh=zh,
         )
-        built.append(
+        top.append(
             {
-                "chain_id": "",
+                "chain_id": f"comp-{idx:03d}",
                 "title": title,
                 "chain_confidence": conf,
                 "confidence": "hypothesis",
@@ -299,7 +333,7 @@ def compose_attack_chains(
                 "finding_ids": [n.finding_id for n in chain_nodes],
                 "steps": [
                     {
-                        "step": idx,
+                        "step": step_idx,
                         "finding_id": n.finding_id,
                         "title": n.title,
                         "primitive": n.primitive,
@@ -309,27 +343,13 @@ def compose_attack_chains(
                         "evidence_refs": list(n.evidence_refs),
                         **({"source_kind": n.source_kind} if n.source_kind != "finding" else {}),
                     }
-                    for idx, n in enumerate(chain_nodes, 1)
+                    for step_idx, n in enumerate(chain_nodes, 1)
                 ],
                 "shared_assets": shared_assets,
                 "unproven_assumptions": assumptions,
                 "narrative": narrative,
             }
         )
-
-    built.sort(
-        key=lambda item: (
-            -confidence_rank[item["chain_confidence"]],
-            -severity_rank[item["composite_severity"]],
-            -len(item["steps"]),
-            -len(item["shared_assets"]),
-            tuple(item["finding_ids"]),
-        )
-    )
-
-    top = built[:max_chains]
-    for idx, chain_item in enumerate(top, 1):
-        chain_item["chain_id"] = f"comp-{idx:03d}"
     return top
 
 

@@ -18,7 +18,7 @@ _DOCKER_ENV_ARG_SECRET_RE = re.compile(
     r"""(?i)^\s*(?:ENV|ARG)\s+([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)[A-Za-z0-9_]*)(?:\s*=\s*|\s+)(.+?)\s*$"""
 )
 _DOCKER_CHMOD_777_RE = re.compile(
-    r"(?i)^\s*RUN\b.*\bchmod\b[^#\n]*\s+(?:(?:-R|--recursive)\s+)*0?777\b"
+    r"(?i)^[ \t]*RUN\b(?>[^#\n]*?\bchmod[ \t]+)(?:[^#\n]*[ \t])?0?777\b"
 )
 _DOCKER_SECRET_PLACEHOLDER_RE = re.compile(
     r"""(?i)^(?:\$|\$\{|["']?\s*["']?$|changeme|placeholder|example|dummy|sample|your[_-]|<[^>]+>|none|null|false|true|test[_-]?key)"""

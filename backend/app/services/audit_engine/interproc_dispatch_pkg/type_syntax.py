@@ -39,8 +39,27 @@ class DispatchEdge:
         }
 
 
+_BRACE_SCAN_RE = re.compile(r"[{}]")
+_PAREN_SCAN_RE = re.compile(r"[()]")
+
+
 def _strip_generic(type_name: str) -> str:
-    base = re.sub(r"<.*>", "", type_name).strip()
+    if "<" in type_name and ">" in type_name:
+        if "\n" in type_name:
+            parts = []
+            for ln in type_name.splitlines():
+                lt = ln.find("<")
+                gt = ln.rfind(">")
+                parts.append(ln[:lt] + ln[gt + 1 :] if lt != -1 and gt > lt else ln)
+            base = "\n".join(parts).strip()
+        else:
+            lt = type_name.find("<")
+            gt = type_name.rfind(">")
+            base = (
+                type_name[:lt] + type_name[gt + 1 :] if lt != -1 and gt > lt else type_name
+            ).strip()
+    else:
+        base = type_name.strip()
     return base.rsplit(".", 1)[-1].rsplit("\\", 1)[-1].rsplit("::", 1)[-1].lstrip("*&").strip()
 
 
@@ -72,13 +91,13 @@ def _extract_brace_block(text: str, open_brace_idx: int) -> str:
     if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
         return ""
     depth = 0
-    for i in range(open_brace_idx, len(text)):
-        if text[i] == "{":
+    for m in _BRACE_SCAN_RE.finditer(text, open_brace_idx):
+        if m.group(0) == "{":
             depth += 1
-        elif text[i] == "}":
+        else:
             depth -= 1
             if depth == 0:
-                return text[open_brace_idx + 1 : i]
+                return text[open_brace_idx + 1 : m.start()]
     return text[open_brace_idx + 1 :]
 
 
@@ -86,13 +105,13 @@ def _extract_balanced_parens(text: str, open_paren_idx: int) -> str:
     if open_paren_idx < 0 or open_paren_idx >= len(text) or text[open_paren_idx] != "(":
         return ""
     depth = 0
-    for i in range(open_paren_idx, len(text)):
-        if text[i] == "(":
+    for m in _PAREN_SCAN_RE.finditer(text, open_paren_idx):
+        if m.group(0) == "(":
             depth += 1
-        elif text[i] == ")":
+        else:
             depth -= 1
             if depth == 0:
-                return text[open_paren_idx + 1 : i]
+                return text[open_paren_idx + 1 : m.start()]
     return text[open_paren_idx + 1 :]
 
 
@@ -103,12 +122,18 @@ def _extract_py_block(text: str, after_sig_idx: int) -> str:
     nl = text.find("\n", colon)
     if nl == -1:
         return text[colon + 1 :]
-    lines = text[nl + 1 :].splitlines()
-    if not lines:
-        return ""
     out: list[str] = []
     base_indent: int | None = None
-    for ln in lines:
+    pos = nl + 1
+    n = len(text)
+    while pos < n:
+        next_nl = text.find("\n", pos)
+        if next_nl == -1:
+            ln = text[pos:]
+            pos = n
+        else:
+            ln = text[pos:next_nl]
+            pos = next_nl + 1
         stripped = ln.strip()
         if not stripped:
             continue

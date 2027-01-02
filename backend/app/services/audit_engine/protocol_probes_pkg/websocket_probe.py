@@ -99,14 +99,16 @@ async def _ws_handshake(
             clean_origin = origin.replace("\r", "").replace("\n", "")
             req_lines.append(f"Origin: {clean_origin}")
         req_lines.extend(["", ""])
-        writer.write("\r\n".join(req_lines).encode("latin-1"))
+        writer.write("\r\n".join(req_lines).encode("latin-1", errors="replace"))
         await asyncio.wait_for(writer.drain(), timeout=timeout_s)
 
         raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
         lines = raw_hdr.decode("latin-1", errors="replace").split("\r\n")
         status_parts = lines[0].split(" ", 2)
         status_code = (
-            int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+            int(status_parts[1])
+            if len(status_parts) >= 2 and status_parts[1].isascii() and status_parts[1].isdigit()
+            else 0
         )
         headers: dict[str, str] = {}
         for line in lines[1:]:
@@ -198,7 +200,7 @@ async def _test_ws_message(
     verdict: dict[str, Any],
     timeout_s: float,
 ) -> None:
-    writer.write(_build_ws_frame(message.encode("utf-8"), opcode=0x1))
+    writer.write(_build_ws_frame(message.encode("utf-8", errors="replace"), opcode=0x1))
     await asyncio.wait_for(writer.drain(), timeout=timeout_s)
     read_timeout = min(timeout_s, 2.0)
     try:

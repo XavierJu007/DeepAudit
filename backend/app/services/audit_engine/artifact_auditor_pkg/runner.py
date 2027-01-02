@@ -84,7 +84,23 @@ def audit_compiled_artifacts(repo_root: Path, *, max_artifacts: int = 100) -> di
             "findings": [],
         }
 
-    resolved_root = root.resolve(strict=True)
+    try:
+        resolved_root = root.resolve(strict=True)
+    except (OSError, ValueError):
+        return {
+            "summary": {
+                "artifacts_scanned": 0,
+                "by_kind": by_kind,
+                "findings_count": 0,
+                "critical": 0,
+                "high": 0,
+                "medium": 0,
+                "low": 0,
+                "skipped_safety": 0,
+            },
+            "artifacts_scanned": [],
+            "findings": [],
+        }
     candidates: list[tuple[str, Path, str, int]] = []
 
     for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):

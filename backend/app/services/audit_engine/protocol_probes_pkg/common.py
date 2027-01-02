@@ -57,9 +57,16 @@ def _redact_obj(value: Any, *, depth: int = 0) -> Any:
     return value
 
 
+def _has_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def _build_same_origin_url(base_url: str, endpoint: str) -> str:
     base_clean = (base_url or "").strip().rstrip("/")
+    if _has_surrogate(base_clean):
+        raise ValueError("Invalid base_url: contains surrogate codepoint")
     parsed_base = urllib.parse.urlsplit(base_clean)
+    base_port = parsed_base.port or (443 if parsed_base.scheme == "https" else 80)
     if (
         parsed_base.scheme not in {"http", "https"}
         or not parsed_base.hostname
@@ -69,11 +76,15 @@ def _build_same_origin_url(base_url: str, endpoint: str) -> str:
     ):
         raise ValueError(f"Invalid base_url: {redact_secrets(base_clean)[:80]}")
     ep = (endpoint or "/graphql").strip()
-    if any(ch in ep for ch in ("\r", "\n", "\x00")) or ep.startswith("//") or ep.startswith("\\"):
+    if (
+        _has_surrogate(ep)
+        or any(ch in ep for ch in ("\r", "\n", "\x00"))
+        or ep.startswith("//")
+        or ep.startswith("\\")
+    ):
         raise ValueError("Off-origin or malformed endpoint blocked")
     if "://" in ep:
         parsed_ep = urllib.parse.urlsplit(ep)
-        base_port = parsed_base.port or (443 if parsed_base.scheme == "https" else 80)
         ep_port = parsed_ep.port or (443 if parsed_ep.scheme == "https" else 80)
         if (
             parsed_ep.scheme != parsed_base.scheme
@@ -91,7 +102,7 @@ def _build_same_origin_url(base_url: str, endpoint: str) -> str:
 
 def _parse_ws_url(ws_url: str) -> tuple[str, str, int, str]:
     raw = (ws_url or "").strip()
-    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+    if _has_surrogate(raw) or any(ch in raw for ch in ("\r", "\n", "\x00")):
         raise ValueError("Malformed ws_url")
     parsed = urllib.parse.urlsplit(raw)
     if (

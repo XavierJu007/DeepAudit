@@ -102,9 +102,11 @@ def _read_zip_entry(
 ) -> bytes | None:
     """Read up to min(MAX_ENTRY_BYTES, remaining_budget) bytes; return None if limit exceeded."""
     max_entry_bytes: int = _aa_attr("MAX_ENTRY_BYTES", MAX_ENTRY_BYTES)
+    min_ratio_bytes: int = _aa_attr("_MIN_RATIO_CHECK_BYTES", _MIN_RATIO_CHECK_BYTES)
+    max_ratio: float = _aa_attr("MAX_COMPRESSION_RATIO", MAX_COMPRESSION_RATIO)
     read_chunk_bytes: int = _aa_attr("_READ_CHUNK_BYTES", _READ_CHUNK_BYTES)
     limit = min(max_entry_bytes, remaining_budget)
-    if limit < 0 or info.file_size > limit:
+    if limit < 0 or info.file_size < 0 or info.file_size > limit:
         return None
     chunks: list[bytes] = []
     total = 0
@@ -114,8 +116,11 @@ def _read_zip_entry(
             if not chunk:
                 break
             total += len(chunk)
-            if total > limit:
+            if total > limit or total > info.file_size:
                 return None
+            if total > min_ratio_bytes and info.compress_type != zipfile.ZIP_STORED:
+                if info.compress_size <= 0 or (total / info.compress_size) > max_ratio:
+                    return None
             chunks.append(chunk)
     return b"".join(chunks)
 
