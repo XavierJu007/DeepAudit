@@ -6810,3 +6810,4022 @@ patterns:
     '
   references:
   - https://cwe.mitre.org/data/definitions/532.html
+- id: cs-deser-binaryformatter
+  title: C# BinaryFormatter unsafe deserialization
+  title_zh: C# BinaryFormatter 不安全反序列化
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: deserialization
+  sinks:
+  - \bnew\s+BinaryFormatter\s*\(
+  - \bBinaryFormatter\b.*\.Deserialize\s*\(
+  sources:
+  - HTTP request body
+  - cookie
+  - message queue
+  bypass_techniques:
+  - Arbitrary type graph reconstruction during deserialization
+  effective_defenses:
+  - Migrate to System.Text.Json with strict target DTO types
+  remediation: Remove BinaryFormatter entirely and deserialize into explicit DTOs with System.Text.Json.
+  fix_example: 'var dto = System.Text.Json.JsonSerializer.Deserialize<OrderDto>(payload);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: cs-deser-newtonsoft-typenamehandling
+  title: Newtonsoft.Json insecure TypeNameHandling configuration
+  title_zh: Newtonsoft.Json TypeNameHandling 不安全反序列化配置
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  - newtonsoft-json
+  category: deserialization
+  sinks:
+  - \bTypeNameHandling\.(?:All|Auto|Objects|Arrays)\b
+  sources:
+  - JSON request body
+  - API payload
+  - cache value
+  bypass_techniques:
+  - Polymorphic type metadata instantiating unintended runtime classes
+  effective_defenses:
+  - Set TypeNameHandling.None or apply an allowlist ISerializationBinder
+  remediation: Use TypeNameHandling.None; if polymorphism is required, enforce an explicit type allowlist binder.
+  fix_example: 'var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.None };
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: cs-deser-los-netdatacontract
+  title: C# legacy formatter unsafe deserialization
+  title_zh: C# LosFormatter/NetDataContractSerializer 等旧式反序列化器风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  - webforms
+  - wcf
+  category: deserialization
+  sinks:
+  - \bnew\s+(?:LosFormatter|SoapFormatter|NetDataContractSerializer|ObjectStateFormatter)\s*\(
+  sources:
+  - ViewState
+  - SOAP message
+  - serialized session blob
+  bypass_techniques:
+  - Untrusted object graph instantiation bypassing declared contract types
+  effective_defenses:
+  - Replace legacy formatters with DataContractSerializer or System.Text.Json
+  remediation: Replace LosFormatter, SoapFormatter, and NetDataContractSerializer with safe schema-bound serializers.
+  fix_example: 'var obj = JsonSerializer.Deserialize<MessageDto>(json);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: cs-deser-javascriptserializer-resolver
+  title: C# JavaScriptSerializer with SimpleTypeResolver
+  title_zh: C# JavaScriptSerializer 启用 SimpleTypeResolver 不安全反序列化
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: deserialization
+  sinks:
+  - \bnew\s+JavaScriptSerializer\s*\(\s*new\s+SimpleTypeResolver\s*\(
+  sources:
+  - HTTP JSON body
+  - query parameter
+  bypass_techniques:
+  - Unrestricted runtime type resolution via embedded type hints
+  effective_defenses:
+  - Omit SimpleTypeResolver and migrate to System.Text.Json
+  remediation: Do not pass SimpleTypeResolver to JavaScriptSerializer; migrate to strongly typed System.Text.Json deserialization.
+  fix_example: 'var serializer = new JavaScriptSerializer();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: cs-sqli-efcore-fromsqlraw
+  title: EF Core SQL injection via FromSqlRaw or ExecuteSqlRaw
+  title_zh: EF Core FromSqlRaw/ExecuteSqlRaw 字符串插值 SQL 注入
+  cwe_id: CWE-89
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - ef-core
+  - aspnet
+  category: sqli
+  sinks:
+  - \.(?:FromSqlRaw|ExecuteSqlRaw(?:Async)?)\s*\(\s*(?:\$[\"']|[\"'][^\"']*[\"']\s*\+)
+  - \.(?:FromSqlRaw|ExecuteSqlRaw(?:Async)?)\s*\(\s*string\.Format\s*\(
+  sources:
+  - controller parameter
+  - route value
+  - query string
+  bypass_techniques:
+  - Interpolated values evaluated as raw SQL syntax instead of bound parameters
+  effective_defenses:
+  - Use FromSql/FromSqlInterpolated or ExecuteSqlInterpolated
+  remediation: Replace interpolated FromSqlRaw/ExecuteSqlRaw calls with FromSqlInterpolated or explicit DbParameter bindings.
+  fix_example: 'var users = db.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE Email = {email}");
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: cs-sqli-adonet-sqlcommand
+  title: ADO.NET SQL injection via concatenated SqlCommand
+  title_zh: ADO.NET SqlCommand 字符串拼接 SQL 注入
+  cwe_id: CWE-89
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - ado-net
+  - aspnet
+  category: sqli
+  sinks:
+  - \bnew\s+(?:Sql|OleDb|Odbc|Npgsql|MySql)Command\s*\(\s*(?:\$[\"']|[\"'][^\"']*[\"']\s*\+)
+  - \.CommandText\s*=\s*(?:\$[\"']|[\"'][^\"']*[\"']\s*\+)
+  sources:
+  - Request.Query
+  - Request.Form
+  - DTO fields
+  bypass_techniques:
+  - Second-order or identifier-clause injection bypassing simple escaping
+  effective_defenses:
+  - Use SqlCommand.Parameters.Add with typed parameters
+  remediation: Use parameterized commands and validate dynamic table or column names via allowlist.
+  fix_example: 'using var cmd = new SqlCommand("SELECT * FROM Users WHERE Id = @id", conn);
+
+    cmd.Parameters.Add("@id", SqlDbType.Int).Value = userId;
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: cs-sqli-dapper-interpolated
+  title: Dapper SQL injection via interpolated query string
+  title_zh: Dapper 动态拼接或插值 SQL 注入
+  cwe_id: CWE-89
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - dapper
+  category: sqli
+  sinks:
+  - \.(?:Query|QueryAsync|QueryFirstOrDefault|Execute|ExecuteAsync)\s*(?:<[^>]+>)?\s*\(\s*(?:\$[\"']|string\.Format\s*\()
+  sources:
+  - API request body
+  - query parameter
+  bypass_techniques:
+  - String interpolation inside Dapper query text before parameterization
+  effective_defenses:
+  - Pass anonymous parameter objects alongside @param placeholders
+  remediation: Use @parameter placeholders with Dapper's anonymous parameter object argument.
+  fix_example: 'var user = await conn.QueryFirstOrDefaultAsync<User>("SELECT * FROM Users WHERE Id = @Id", new { Id = id });
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: cs-xss-razor-html-raw
+  title: ASP.NET Razor XSS via Html.Raw
+  title_zh: ASP.NET Razor 使用 Html.Raw 导致 XSS
+  cwe_id: CWE-79
+  owasp: A03:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - razor
+  category: xss
+  sinks:
+  - \bHtml\.Raw\s*\(\s*(?![\"']|HtmlEncoder|WebUtility)
+  sources:
+  - Model properties
+  - ViewData
+  - query string
+  bypass_techniques:
+  - Bypassing Razor automatic HTML encoding on dynamic content
+  effective_defenses:
+  - Use standard @Model rendering or sanitize rich HTML via an allowlist sanitizer
+  remediation: Avoid Html.Raw on untrusted data; rely on Razor's default output encoding.
+  fix_example: '@Model.DisplayName
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: cs-xss-blazor-markupstring
+  title: Blazor XSS via unescaped MarkupString cast
+  title_zh: Blazor 使用 MarkupString 渲染未转义 HTML 导致 XSS
+  cwe_id: CWE-79
+  owasp: A03:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - blazor
+  - dotnet
+  category: xss
+  sinks:
+  - \(\s*MarkupString\s*\)\s*(?![\"'])
+  - \bnew\s+MarkupString\s*\(\s*(?![\"'])
+  sources:
+  - component parameter
+  - API response
+  - user input
+  bypass_techniques:
+  - Bypassing Blazor render-tree encoding via raw HTML markup casting
+  effective_defenses:
+  - Render plain strings normally or sanitize markup with a strict HTML sanitizer
+  remediation: Do not cast untrusted strings to MarkupString without allowlist HTML sanitization.
+  fix_example: '<div>@userMessage</div>
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: cs-blazor-jsinterop-eval
+  title: Blazor JSInterop dynamic eval invocation
+  title_zh: Blazor JSInterop 动态调用 eval 注入风险
+  cwe_id: CWE-94
+  owasp: A03:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - blazor
+  - dotnet
+  category: code_injection
+  sinks:
+  - \.Invoke(?:Void)?Async\s*(?:<[^>]+>)?\s*\(\s*[\"'](?:eval|Function)[\"']
+  sources:
+  - component state
+  - user input
+  - route parameter
+  bypass_techniques:
+  - Crossing C# to browser JS boundary with dynamically constructed script text
+  effective_defenses:
+  - Invoke static named JS module functions with typed data arguments
+  remediation: Replace JSInterop eval calls with explicit exported JS functions receiving validated parameters.
+  fix_example: 'await JS.InvokeVoidAsync("appModule.highlightElement", elementId);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/94.html
+  source: builtin
+- id: cs-xxe-xmldocument-resolver
+  title: C# XML parser XXE via DtdProcessing.Parse or XmlResolver
+  title_zh: C# XmlDocument/XmlTextReader 未禁用 DTD 与外部实体导致 XXE
+  cwe_id: CWE-611
+  owasp: A05:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: xxe
+  sinks:
+  - \bDtdProcessing\.Parse\b
+  - \.XmlResolver\s*=\s*new\s+XmlUrlResolver\s*\(
+  - \bnew\s+XmlTextReader\s*\(
+  sources:
+  - uploaded XML
+  - SOAP body
+  - webhook XML
+  bypass_techniques:
+  - External entity resolution enabling file disclosure or SSRF
+  effective_defenses:
+  - Configure XmlReaderSettings with DtdProcessing.Prohibit and XmlResolver = null
+  remediation: Use XmlReader.Create with DtdProcessing.Prohibit and set XmlResolver to null.
+  fix_example: 'var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/611.html
+  source: builtin
+- id: cs-xpath-injection-selectnodes
+  title: C# XPath injection via dynamic SelectNodes expression
+  title_zh: C# SelectNodes 动态拼接 XPath 注入
+  cwe_id: CWE-643
+  owasp: A03:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: injection
+  sinks:
+  - \.(?:SelectNodes|SelectSingleNode)\s*\(\s*(?:\$[\"']|[\"'][^\"']*[\"']\s*\+)
+  sources:
+  - query parameter
+  - form input
+  - HTTP header
+  bypass_techniques:
+  - Dynamic predicate manipulation altering XML node selection logic
+  effective_defenses:
+  - Use XPath variable bindings via custom XsltContext or LINQ to XML filters
+  remediation: Avoid string concatenation in XPath expressions; filter XML safely using LINQ to XML.
+  fix_example: 'var node = doc.Descendants("user").FirstOrDefault(u => (string?)u.Attribute("id") == id);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/643.html
+  source: builtin
+- id: cs-ldap-filter-injection
+  title: C# LDAP filter injection in DirectorySearcher
+  title_zh: C# DirectorySearcher 动态拼接 LDAP 过滤器注入
+  cwe_id: CWE-90
+  owasp: A03:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: injection
+  sinks:
+  - \bnew\s+DirectorySearcher\s*\([^)]*(?:\$[\"']|[\"']\s*\+)
+  - \.Filter\s*=\s*(?:\$[\"']|[\"'][^\"']*[\"']\s*\+)
+  sources:
+  - login username
+  - search query
+  bypass_techniques:
+  - Unescaped LDAP filter metacharacters altering directory query semantics
+  effective_defenses:
+  - Escape filter values per RFC 4515 and validate DN components
+  remediation: Strictly escape all untrusted inputs before constructing LDAP search filters.
+  fix_example: 'var safeUser = EscapeLdapFilter(username);
+
+    searcher.Filter = $"(sAMAccountName={safeUser})";
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/90.html
+  source: builtin
+- id: cs-cmdi-process-start-shell
+  title: C# OS command injection via Process.Start shell execution
+  title_zh: C# Process.Start 通过 Shell 执行命令注入
+  cwe_id: CWE-78
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: cmdi
+  sinks:
+  - \bProcess\.Start\s*\(\s*[\"'](?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|bash|sh)[\"']
+  - \bUseShellExecute\s*=\s*true\b
+  sources:
+  - API parameter
+  - file name
+  - CLI argument
+  bypass_techniques:
+  - Shell metacharacter interpretation when passing dynamic arguments via a shell
+  effective_defenses:
+  - Set UseShellExecute = false and populate ProcessStartInfo.ArgumentList
+  remediation: Invoke target binaries directly with UseShellExecute = false and pass arguments via ArgumentList.
+  fix_example: 'var psi = new ProcessStartInfo("git") { UseShellExecute = false };
+
+    psi.ArgumentList.Add("status");
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/78.html
+  source: builtin
+- id: cs-path-traversal-file-io
+  title: C# path traversal via Path.Combine and File I/O
+  title_zh: C# Path.Combine/File API 未校验目录边界导致路径遍历
+  cwe_id: CWE-22
+  owasp: A01:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: path_traversal
+  sinks:
+  - \b(?:File\.(?:ReadAllText|ReadAllBytes|OpenRead|Delete|WriteAllText)|PhysicalFile)\s*\(\s*Path\.Combine\s*\(
+  sources:
+  - route parameter
+  - query filename
+  - upload filename
+  bypass_techniques:
+  - Absolute second argument in Path.Combine discarding base directory prefix
+  effective_defenses:
+  - Canonicalize with Path.GetFullPath and verify base-directory prefix with separator
+  remediation: Resolve full paths and ensure the target stays under the canonical root directory before file access.
+  fix_example: 'var full = Path.GetFullPath(Path.Combine(root, name));
+
+    if (!full.StartsWith(root + Path.DirectorySeparatorChar)) throw new UnauthorizedAccessException();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/22.html
+  source: builtin
+- id: cs-path-zip-slip-extract
+  title: C# Zip Slip via unvalidated ZipArchiveEntry extraction
+  title_zh: C# ZipArchiveEntry.ExtractToFile 缺少路径边界校验导致 Zip Slip
+  cwe_id: CWE-22
+  owasp: A01:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: path_traversal
+  sinks:
+  - \.ExtractToFile\s*\(
+  sources:
+  - uploaded ZIP archive
+  - external package
+  bypass_techniques:
+  - Relative traversal entries writing outside the destination extraction folder
+  effective_defenses:
+  - Verify Path.GetFullPath(dest) starts with canonical destination root before extracting
+  remediation: Validate each archive entry's resolved path against the target extraction directory before writing.
+  fix_example: 'var dest = Path.GetFullPath(Path.Combine(targetDir, entry.FullName));
+
+    if (!dest.StartsWith(targetDir + Path.DirectorySeparatorChar)) throw new IOException();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/22.html
+  source: builtin
+- id: cs-ssrf-httpclient-dynamic
+  title: C# SSRF via unvalidated HttpClient or WebClient URL
+  title_zh: C# HttpClient/WebClient 请求未校验 URL 导致 SSRF
+  cwe_id: CWE-918
+  owasp: A10:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: ssrf
+  sinks:
+  - \b(?:httpClient|client|_httpClient)\.(?:GetAsync|GetStringAsync|PostAsync|SendAsync)\s*\(\s*(?![\"']https?://[a-zA-Z0-9.-]+)
+  - \bnew\s+WebClient\s*\(\s*\)\.(?:DownloadString|DownloadData)\s*\(
+  sources:
+  - webhook URL
+  - query url parameter
+  - remote avatar URL
+  bypass_techniques:
+  - Redirects or non-public IP resolution reaching internal metadata services
+  effective_defenses:
+  - Restrict schemes to https, validate resolved IP ranges, and disable auto-redirect
+  remediation: Validate host allowlists and resolved public IPs before issuing outbound HttpClient requests.
+  fix_example: 'if (uri.Scheme != Uri.UriSchemeHttps || IsPrivateIp(ip)) throw new SecurityException();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/918.html
+  source: builtin
+- id: cs-authz-allowanonymous-sensitive
+  title: ASP.NET Core [AllowAnonymous] on privileged endpoint
+  title_zh: ASP.NET Core 敏感接口误标 [AllowAnonymous] 导致未授权访问
+  cwe_id: CWE-862
+  owasp: A01:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - dotnet
+  category: authz
+  sinks:
+  - \[AllowAnonymous\]\s*(?:public\s+(?:async\s+)?[\w<>]+\s+(?:Admin|Delete|Remove|Update|Grant|Export|Reset))
+  sources:
+  - HTTP request
+  - controller action
+  bypass_techniques:
+  - Action-level [AllowAnonymous] overriding controller-level [Authorize]
+  effective_defenses:
+  - Apply global fallback authorization policy and audit every [AllowAnonymous] attribute
+  remediation: Remove [AllowAnonymous] from sensitive operations and enforce role or policy-based [Authorize].
+  fix_example: '[Authorize(Roles = "Admin")]
+
+    public IActionResult DeleteUser(int id)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/862.html
+  source: builtin
+- id: cs-csrf-ignore-antiforgery
+  title: ASP.NET Core CSRF protection disabled via IgnoreAntiforgeryToken
+  title_zh: ASP.NET Core 使用 IgnoreAntiforgeryToken 禁用 CSRF 防护
+  cwe_id: CWE-352
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - razor
+  - dotnet
+  category: csrf
+  sinks:
+  - \[IgnoreAntiforgeryToken\]
+  sources:
+  - cross-site form POST
+  - cookie-authenticated request
+  bypass_techniques:
+  - Browser automatically attaching session cookies on cross-origin state changes
+  effective_defenses:
+  - Keep AutoValidateAntiforgeryToken enabled and pair cookies with SameSite=Lax/Strict
+  remediation: Remove [IgnoreAntiforgeryToken] on cookie-authenticated state-changing endpoints.
+  fix_example: '[HttpPost]
+
+    [ValidateAntiForgeryToken]
+
+    public IActionResult UpdateProfile(ProfileDto dto)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/352.html
+  source: builtin
+- id: cs-tls-cert-validation-bypass
+  title: C# TLS certificate verification bypassed
+  title_zh: C# 禁用 TLS 证书校验导致中间人攻击风险
+  cwe_id: CWE-295
+  owasp: A02:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: crypto
+  sinks:
+  - \bServerCertificateCustomValidationCallback\s*=\s*(?:\([^)]*\)|_)\s*=>\s*true\b
+  - \bDangerousAcceptAnyServerCertificateValidator\b
+  - \bServicePointManager\.ServerCertificateValidationCallback\s*\+?=\s*.*=>\s*true\b
+  sources:
+  - outbound TLS connection
+  - HttpClientHandler
+  bypass_techniques:
+  - Trusting arbitrary self-signed or mismatched certificates in transit
+  effective_defenses:
+  - Rely on system trust store or validate pinned certificate thumbprints
+  remediation: Remove unconditional true callbacks and enforce standard TLS certificate chain validation.
+  fix_example: 'using var handler = new HttpClientHandler();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/295.html
+  source: builtin
+- id: cs-cors-allowanyorigin-creds
+  title: ASP.NET Core permissive CORS with credentials enabled
+  title_zh: ASP.NET Core CORS 允许任意源并开启 AllowCredentials
+  cwe_id: CWE-942
+  owasp: A05:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - dotnet
+  category: cors
+  sinks:
+  - \bSetIsOriginAllowed\s*\(\s*(?:origin|_)\s*=>\s*true\s*\)
+  sources:
+  - HTTP Origin header
+  bypass_techniques:
+  - Reflecting arbitrary origins alongside credentialed CORS responses
+  effective_defenses:
+  - Explicitly enumerate allowed origins via WithOrigins
+  remediation: Replace SetIsOriginAllowed(_ => true) with a strict allowlist passed to WithOrigins().
+  fix_example: 'policy.WithOrigins("https://app.example.com").AllowCredentials();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/942.html
+  source: builtin
+- id: cs-signalr-missing-authorize
+  title: ASP.NET Core SignalR Hub missing authorization
+  title_zh: ASP.NET Core SignalR Hub 缺少 [Authorize] 鉴权
+  cwe_id: CWE-306
+  owasp: A07:2021
+  severity: high
+  languages:
+  - csharp
+  frameworks:
+  - signalr
+  - aspnet
+  - dotnet
+  category: api
+  sinks:
+  - \bpublic\s+class\s+\w+\s*:\s*Hub(?:<[^>]+>)?\b
+  sources:
+  - WebSocket SignalR invocation
+  - hub method arguments
+  bypass_techniques:
+  - Unauthenticated clients invoking real-time hub broadcast or command methods
+  effective_defenses:
+  - Decorate Hub classes and methods with [Authorize] and validate group ownership
+  remediation: Require [Authorize] on SignalR hubs and verify caller tenant/group membership inside hub methods.
+  fix_example: '[Authorize]
+
+    public class NotificationHub : Hub
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/306.html
+  source: builtin
+- id: cs-grpc-unencrypted-channel
+  title: .NET gRPC channel configured for plaintext HTTP/2
+  title_zh: .NET gRPC 客户端使用明文 HTTP/2 通道或关闭证书校验
+  cwe_id: CWE-319
+  owasp: A02:2021
+  severity: medium
+  languages:
+  - csharp
+  frameworks:
+  - grpc
+  - dotnet
+  category: api
+  sinks:
+  - GrpcChannel\.ForAddress\s*\(\s*[\"']http://
+  - System\.Net\.Http\.SocketsHttpHandler\.Http2UnencryptedSupport
+  sources:
+  - RPC credentials
+  - service-to-service traffic
+  bypass_techniques:
+  - Network eavesdropping or token interception over plaintext gRPC links
+  effective_defenses:
+  - Use https:// endpoints with TLS or mTLS client certificates
+  remediation: Configure gRPC channels over TLS (https://) and disable unencrypted HTTP/2 support in production.
+  fix_example: 'using var channel = GrpcChannel.ForAddress("https://api.internal.example.com");
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/319.html
+  source: builtin
+- id: cs-jwt-disable-validation
+  title: ASP.NET Core JWT validation checks disabled
+  title_zh: ASP.NET Core TokenValidationParameters 关闭 JWT 签名或声明校验
+  cwe_id: CWE-347
+  owasp: A07:2021
+  severity: critical
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - dotnet
+  category: auth
+  sinks:
+  - \bValidate(?:IssuerSigningKey|Issuer|Audience|Lifetime)\s*=\s*false\b
+  sources:
+  - Authorization Bearer token
+  bypass_techniques:
+  - Accepting forged, expired, or cross-service JWT tokens
+  effective_defenses:
+  - Enable signature, issuer, audience, and lifetime validation
+  remediation: Keep all TokenValidationParameters validation flags set to true with strong signing keys.
+  fix_example: 'options.TokenValidationParameters = new TokenValidationParameters { ValidateIssuerSigningKey = true, ValidateIssuer
+    = true, ValidateAudience = true, ValidateLifetime = true };
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/347.html
+  source: builtin
+- id: cs-open-redirect-localredirect
+  title: ASP.NET Core open redirect via Redirect instead of LocalRedirect
+  title_zh: ASP.NET Core Redirect() 未校验本地路径导致开放重定向
+  cwe_id: CWE-601
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - dotnet
+  category: open_redirect
+  sinks:
+  - \breturn\s+Redirect\s*\(\s*(?:returnUrl|next|redirectUrl|url)\b
+  sources:
+  - returnUrl query parameter
+  bypass_techniques:
+  - Redirecting authenticated users to external phishing domains
+  effective_defenses:
+  - Use LocalRedirect() or Url.IsLocalUrl() check before redirecting
+  remediation: Validate target URLs with Url.IsLocalUrl or use LocalRedirect() for post-auth redirects.
+  fix_example: 'return Url.IsLocalUrl(returnUrl) ? LocalRedirect(returnUrl) : RedirectToAction("Index");
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/601.html
+  source: builtin
+- id: cs-crypto-weak-hash-ecb
+  title: C# weak hash, legacy cipher, or ECB mode usage
+  title_zh: C# 使用 MD5/SHA1/DES 或 ECB 分组模式等弱加密
+  cwe_id: CWE-327
+  owasp: A02:2021
+  severity: medium
+  languages:
+  - csharp
+  frameworks:
+  - dotnet
+  - aspnet
+  category: crypto
+  sinks:
+  - \b(?:MD5|SHA1|DES|TripleDES|RC2)\.Create\s*\(
+  - \bCipherMode\.ECB\b
+  sources:
+  - password hashing
+  - data encryption
+  - token integrity
+  bypass_techniques:
+  - Collision weakness or deterministic block leakage under ECB mode
+  effective_defenses:
+  - Use SHA-256+, AES-GCM, and PBKDF2/Argon2 for password hashing
+  remediation: Replace legacy algorithms and ECB mode with AES-GCM (authenticated encryption) and SHA-256/512.
+  fix_example: 'using var aes = new AesGcm(key, AesGcm.TagByteSizes.MaxSize);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/327.html
+  source: builtin
+- id: cs-mass-assignment-overposting
+  title: ASP.NET Core mass assignment via direct entity binding
+  title_zh: ASP.NET Core 控制器直接绑定数据库实体存在越权赋值风险
+  cwe_id: CWE-915
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - csharp
+  frameworks:
+  - aspnet
+  - ef-core
+  - dotnet
+  category: mass_assignment
+  sinks:
+  - \b(?:TryUpdateModelAsync|UpdateModelAsync)\s*<
+  sources:
+  - HTTP form body
+  - JSON payload
+  bypass_techniques:
+  - Binding unexpected privileged fields like IsAdmin or Role onto entity models
+  effective_defenses:
+  - Bind exclusively to explicit input DTOs or use strict [Bind] allowlists
+  remediation: Accept purpose-built request DTOs and map only permitted properties onto domain entities.
+  fix_example: 'public async Task<IActionResult> Update(UpdateProfileDto dto)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/915.html
+  source: builtin
+- id: rb-deser-marshal-load
+  title: Ruby Marshal.load unsafe deserialization
+  title_zh: Ruby Marshal.load 不安全反序列化
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  - sidekiq
+  category: deserialization
+  sinks:
+  - \bMarshal\.(?:load|restore)\s*\(
+  sources:
+  - cookie
+  - Redis payload
+  - HTTP body
+  bypass_techniques:
+  - Instantiating arbitrary Ruby object graphs during unmarshaling
+  effective_defenses:
+  - Replace Marshal with JSON.parse for untrusted or cross-boundary data
+  remediation: Avoid Marshal.load on untrusted input; serialize plain data structures with JSON.
+  fix_example: 'data = JSON.parse(raw_payload)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: rb-deser-yaml-load
+  title: Ruby YAML.load unsafe deserialization
+  title_zh: Ruby YAML.load/Psych.load 未启用 safe_load 导致反序列化风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: deserialization
+  sinks:
+  - \b(?:YAML|Psych)\.load\s*\(
+  sources:
+  - uploaded YAML
+  - config payload
+  - database column
+  bypass_techniques:
+  - Constructing arbitrary Ruby classes via YAML object tags
+  effective_defenses:
+  - Use YAML.safe_load with explicit permitted_classes allowlist
+  remediation: Replace YAML.load with YAML.safe_load and restrict permitted classes to minimal data types.
+  fix_example: 'config = YAML.safe_load(raw_yaml, permitted_classes: [Date], aliases: false)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: rb-ssti-erb-new
+  title: Ruby ERB / Rails inline template SSTI
+  title_zh: Ruby ERB.new 或 Rails render inline 导致模板注入
+  cwe_id: CWE-1336
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: ssti
+  sinks:
+  - \bERB\.new\s*\(
+  - \brender\s+(?:inline|text)\s*:\s*(?![\"'][^#]*[\"']\s*$)
+  sources:
+  - params
+  - stored template text
+  - email template
+  bypass_techniques:
+  - Evaluating embedded Ruby expressions within untrusted template strings
+  effective_defenses:
+  - Use static template files with bound locals or logic-less templates like Liquid
+  remediation: 'Never pass dynamic user input as an ERB template source or render inline: value.'
+  fix_example: 'render template: ''reports/show'', locals: { title: params[:title] }
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/1336.html
+  source: builtin
+- id: rb-code-eval-instance-eval
+  title: Ruby dynamic code evaluation (eval / instance_eval / class_eval)
+  title_zh: Ruby eval/instance_eval/class_eval 动态代码执行风险
+  cwe_id: CWE-94
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: code_injection
+  sinks:
+  - \b(?:instance_eval|class_eval|module_eval|Kernel\.eval|binding\.eval)\s*\(
+  - \beval\s*\(\s*(?![\"'])
+  sources:
+  - params
+  - DSL expression
+  - webhook config
+  bypass_techniques:
+  - Dynamic expression parsing executing arbitrary Ruby statements
+  effective_defenses:
+  - Replace eval with explicit hash dispatch or safe expression parsers
+  remediation: Remove eval family calls on dynamic inputs and map operations through explicit allowlists.
+  fix_example: 'ALLOWED_OPS.fetch(op_name).call(arg)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/94.html
+  source: builtin
+- id: rb-code-dynamic-send
+  title: Ruby unsafe dynamic dispatch via send / public_send / constantize
+  title_zh: Ruby send/public_send/constantize 动态方法或类解析风险
+  cwe_id: CWE-470
+  owasp: A03:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: code_injection
+  sinks:
+  - \.(?:send|public_send|__send__|constantize|safe_constantize)\s*\(\s*(?:params|req|input|name|method_name)
+  sources:
+  - params
+  - JSON payload
+  - job arguments
+  bypass_techniques:
+  - Invoking unintended private/system methods or resolving arbitrary classes
+  effective_defenses:
+  - Restrict dynamic method names and class names against a frozen allowlist
+  remediation: Validate method or class identifiers against a strict constant allowlist before dispatch.
+  fix_example: 'handler = ALLOWED_HANDLERS.fetch(params[:type])
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/470.html
+  source: builtin
+- id: rb-sqli-activerecord-where
+  title: Rails ActiveRecord SQL injection via interpolated where/find_by_sql
+  title_zh: Rails ActiveRecord where/find_by_sql 字符串插值 SQL 注入
+  cwe_id: CWE-89
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  - activerecord
+  category: sqli
+  sinks:
+  - \.(?:where|find_by_sql|select_all|exec_query)\s*\(\s*[\"'][^\"']*#\{
+  - \.where\s*\([^)]*[\"']\s*\+
+  sources:
+  - params
+  - request headers
+  - DTO fields
+  bypass_techniques:
+  - Ruby string interpolation breaking out of SQL string context
+  effective_defenses:
+  - Use ActiveRecord hash conditions or ? / named bind placeholders
+  remediation: Pass values via ActiveRecord hash syntax or parameterized placeholder arrays.
+  fix_example: 'User.where("email = ?", params[:email])
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: rb-sqli-activerecord-order-pluck
+  title: Rails ActiveRecord SQL injection in order/group/pluck clauses
+  title_zh: Rails ActiveRecord order/group/pluck 动态 SQL 片段注入
+  cwe_id: CWE-89
+  owasp: A03:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  - activerecord
+  category: sqli
+  sinks:
+  - \.(?:order|group|having|pluck|reorder)\s*\(\s*(?:params\[|[\"'][^\"']*#\{)
+  sources:
+  - sort query parameter
+  - column selection param
+  bypass_techniques:
+  - Clause injection where standard value placeholders cannot bind identifiers
+  effective_defenses:
+  - Map dynamic column names and directions through an explicit allowlist
+  remediation: Validate sort columns and directions against a fixed allowlist before calling order().
+  fix_example: 'col = ALLOWED_SORT.fetch(params[:sort], ''created_at'')
+
+    Item.order(col => :asc)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: rb-mass-assignment-permit-bang
+  title: Rails mass assignment via params.permit!
+  title_zh: Rails 强参数误用 params.permit! 导致批量赋值漏洞
+  cwe_id: CWE-915
+  owasp: A01:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  category: mass_assignment
+  sinks:
+  - \.permit!\b
+  - \bwithout_protection\s*:\s*true\b
+  sources:
+  - HTTP request params
+  bypass_techniques:
+  - Bypassing Strong Parameters to assign admin, role, or foreign-key columns
+  effective_defenses:
+  - Explicitly enumerate permitted scalar attributes with params.require(...).permit(...)
+  remediation: Replace permit! with an explicit allowlist of user-editable model attributes.
+  fix_example: 'params.require(:user).permit(:name, :bio)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/915.html
+  source: builtin
+- id: rb-csrf-skip-authenticity-token
+  title: Rails CSRF protection disabled via skip_before_action
+  title_zh: Rails 控制器跳过 verify_authenticity_token 禁用 CSRF 防护
+  cwe_id: CWE-352
+  owasp: A01:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  category: csrf
+  sinks:
+  - \bskip_before_action\s+:verify_authenticity_token\b
+  - \bprotect_from_forgery\s+with:\s*:null_session\b
+  sources:
+  - cross-site form request
+  - cookie session
+  bypass_techniques:
+  - State-changing cookie-authenticated endpoints accepting forged cross-origin requests
+  effective_defenses:
+  - 'Use protect_from_forgery with: :exception and token-based auth for pure APIs'
+  remediation: Keep verify_authenticity_token enabled on cookie-authenticated controllers.
+  fix_example: 'protect_from_forgery with: :exception
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/352.html
+  source: builtin
+- id: rb-cmdi-kernel-open-pipe
+  title: Ruby command injection via Kernel.open, IO.popen, or shell execution
+  title_zh: Ruby Kernel.open/IO.popen/system 单字符串命令注入
+  cwe_id: CWE-78
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: cmdi
+  sinks:
+  - \b(?:Kernel\.)?open\s*\(\s*(?:params|path|url|filename)
+  - \bIO\.popen\s*\(\s*[\"'][^\"']*#\{
+  - \bsystem\s*\(\s*[\"'][^\"']*#\{
+  sources:
+  - params
+  - filename
+  - external input
+  bypass_techniques:
+  - Leading pipe character in Kernel.open invoking a subshell
+  effective_defenses:
+  - Use File.open for files and multi-argument system/Open3.capture2e for commands
+  remediation: Replace Kernel.open with File.open and pass command arguments as an array to Open3.
+  fix_example: 'Open3.capture2e("ls", "-la", safe_dir)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/78.html
+  source: builtin
+- id: rb-path-traversal-send-file
+  title: Rails path traversal via send_file or File.read
+  title_zh: Rails send_file/File.read 未校验路径导致目录遍历
+  cwe_id: CWE-22
+  owasp: A01:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  - ruby
+  category: path_traversal
+  sinks:
+  - \b(?:send_file|File\.read|File\.binread)\s*\(\s*(?:Rails\.root\.join\([^)]*params|params\[)
+  sources:
+  - params[:file]
+  - params[:path]
+  bypass_techniques:
+  - Traversal segments escaping public or download storage roots
+  effective_defenses:
+  - Expand path with File.expand_path and enforce root directory prefix check
+  remediation: Resolve canonical paths and verify containment inside the intended base directory before serving.
+  fix_example: 'full = File.expand_path(filename, BASE_DIR)
+
+    raise ''blocked'' unless full.start_with?("#{BASE_DIR}/")
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/22.html
+  source: builtin
+- id: rb-xss-html-safe-raw
+  title: Rails XSS via html_safe or raw helper
+  title_zh: Rails 视图使用 html_safe/raw 绕过自动转义导致 XSS
+  cwe_id: CWE-79
+  owasp: A03:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  category: xss
+  sinks:
+  - \.html_safe\b
+  - \braw\s*\(\s*(?!\"|<)
+  sources:
+  - model attributes
+  - params
+  - rich text fields
+  bypass_techniques:
+  - Marking untrusted strings as safe HTML before ERB rendering
+  effective_defenses:
+  - Use default ERB escaping or sanitize helper with strict tag allowlist
+  remediation: Remove html_safe/raw on user-controlled strings; use sanitize() when limited HTML is required.
+  fix_example: '<%= sanitize(post.body, tags: %w[p b i a]) %>
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: rb-open-redirect-redirect-to
+  title: Rails open redirect via unvalidated redirect_to
+  title_zh: Rails redirect_to 未限制目标主机导致开放重定向
+  cwe_id: CWE-601
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  category: open_redirect
+  sinks:
+  - \bredirect_to\s+(?:params\[|request\.referer)
+  sources:
+  - params[:next]
+  - Referer header
+  bypass_techniques:
+  - Supplying external URLs or protocol-relative paths as redirect targets
+  effective_defenses:
+  - 'Set allow_other_host: false or redirect only to verified relative paths'
+  remediation: 'Restrict redirect_to targets to internal paths and keep allow_other_host: false.'
+  fix_example: 'redirect_to safe_path, allow_other_host: false
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/601.html
+  source: builtin
+- id: rb-ssrf-open-uri-nethttp
+  title: Ruby SSRF via open-uri or Net::HTTP dynamic URL
+  title_zh: Ruby URI.open/Net::HTTP/HTTParty 请求未校验目标导致 SSRF
+  cwe_id: CWE-918
+  owasp: A10:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: ssrf
+  sinks:
+  - \bURI\.open\s*\(
+  - \b(?:Net::HTTP\.get|HTTParty\.get|Faraday\.get)\s*\(\s*(?![\"']https?://[a-zA-Z0-9.-]+)
+  sources:
+  - webhook URL
+  - import URL
+  - params
+  bypass_techniques:
+  - Redirects or non-public IP resolution targeting internal services
+  effective_defenses:
+  - Validate URL scheme, hostname allowlist, and resolved IP addresses
+  remediation: Verify URLs against an allowlist and block loopback, link-local, and private IP ranges.
+  fix_example: 'validate_public_https_url!(url)
+
+    Net::HTTP.get_response(URI.parse(url))
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/918.html
+  source: builtin
+- id: rb-xxe-nokogiri-rexml
+  title: Ruby Nokogiri XML parser with entity expansion enabled
+  title_zh: Ruby Nokogiri 解析 XML 启用 NOENT/DTDLOAD 导致 XXE
+  cwe_id: CWE-611
+  owasp: A05:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  - nokogiri
+  category: xxe
+  sinks:
+  - \bNokogiri::XML::ParseOptions::(?:NOENT|DTDLOAD)\b
+  - \bREXML::Document\.new\s*\(
+  sources:
+  - uploaded XML
+  - SOAP/SAML payload
+  bypass_techniques:
+  - DTD loading or entity expansion exposing local files or triggering DoS
+  effective_defenses:
+  - Use Nokogiri default strict non-networked parser options without NOENT
+  remediation: Disable NOENT and DTDLOAD flags and pass NONET when parsing untrusted XML with Nokogiri.
+  fix_example: 'Nokogiri::XML(raw) { |cfg| cfg.nonet.noblanks }
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/611.html
+  source: builtin
+- id: rb-rack-session-secret-weak
+  title: Rails/Rack hardcoded secret_key_base or cookie secret
+  title_zh: Rails/Rack 硬编码 secret_key_base 或会话密钥
+  cwe_id: CWE-798
+  owasp: A02:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  - rack
+  - sinatra
+  category: secrets
+  sinks:
+  - \bsecret_key_base\s*=\s*[\"'][A-Za-z0-9+/=_-]{12,}[\"']
+  - Rack::Session::Cookie.*secret:\s*[\"'][^\"']+[\"']
+  sources:
+  - source repository
+  - container config
+  bypass_techniques:
+  - Session cookie forgery and signed-message tampering using leaked static secrets
+  effective_defenses:
+  - Load high-entropy secrets from environment or encrypted credentials store
+  remediation: Remove hardcoded session secrets and inject them via Rails credentials or secret management.
+  fix_example: 'config.secret_key_base = ENV.fetch(''SECRET_KEY_BASE'')
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/798.html
+  source: builtin
+- id: rb-rack-cors-wildcard-creds
+  title: Rack::Cors permissive wildcard origin with credentials
+  title_zh: Rack::Cors 通配符 origins 配置并开启 credentials
+  cwe_id: CWE-942
+  owasp: A05:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rack
+  - rails
+  category: cors
+  sinks:
+  - \borigins\s+[\"']\*[\"']
+  sources:
+  - HTTP Origin header
+  bypass_techniques:
+  - Cross-origin credentialed requests exposing authenticated API responses
+  effective_defenses:
+  - Enumerate trusted origin hostnames explicitly and disable credentials on wildcard routes
+  remediation: Restrict rack-cors origins to explicit production domains rather than '*'.
+  fix_example: 'origins ''https://app.example.com''
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/942.html
+  source: builtin
+- id: rb-actioncable-missing-auth
+  title: Rails ActionCable connection or channel lacking auth
+  title_zh: Rails ActionCable 连接或频道缺少身份校验
+  cwe_id: CWE-306
+  owasp: A07:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - rails
+  - actioncable
+  category: api
+  sinks:
+  - \bclass\s+Connection\s*<\s*ActionCable::Connection::Base\b
+  - \bstream_from\s+[\"'][^\"']*#\{params
+  sources:
+  - WebSocket upgrade
+  - subscription params
+  bypass_techniques:
+  - Subscribing to arbitrary tenant channels without ownership checks
+  effective_defenses:
+  - Call reject_unauthorized_connection and authorize channel subscriptions server-side
+  remediation: Authenticate users inside ActionCable Connection#connect and verify resource access in subscribed.
+  fix_example: "def find_verified_user\n  User.find_by(id: cookies.encrypted[:user_id]) || reject_unauthorized_connection\n\
+    end\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/306.html
+  source: builtin
+- id: rb-sidekiq-unsafe-job-args
+  title: Sidekiq worker dynamic class or object deserialization from args
+  title_zh: Sidekiq 任务参数动态反射或反序列化风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - sidekiq
+  - rails
+  category: deserialization
+  sinks:
+  - \bdef\s+perform\b.*(?:\.constantize|Marshal\.load|YAML\.load)\b
+  sources:
+  - Redis job queue payload
+  - enqueue arguments
+  bypass_techniques:
+  - Tampered queue payloads triggering unintended classes or object graphs
+  effective_defenses:
+  - Pass primitive IDs in Sidekiq job arguments and enforce allowlisted dispatch
+  remediation: Keep Sidekiq job arguments strictly JSON primitives and avoid dynamic constantize or Marshal.
+  fix_example: "def perform(record_id)\n  Order.find(record_id).process!\nend\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: rb-sidekiq-web-unauthenticated
+  title: Sidekiq Web UI mounted without authentication constraint
+  title_zh: Sidekiq::Web 管理界面未受身份认证保护暴露
+  cwe_id: CWE-306
+  owasp: A01:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - sidekiq
+  - rails
+  category: authz
+  sinks:
+  - \bmount\s+Sidekiq::Web\b
+  sources:
+  - HTTP route /sidekiq
+  bypass_techniques:
+  - Direct queue inspection, job deletion, or retry manipulation by anonymous users
+  effective_defenses:
+  - Wrap mount Sidekiq::Web in an authenticated admin route constraint
+  remediation: Protect Sidekiq::Web with an admin-only authentication constraint in routes.rb.
+  fix_example: "authenticate :user, ->(u) { u.admin? } do\n  mount Sidekiq::Web => '/sidekiq'\nend\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/306.html
+  source: builtin
+- id: rb-crypto-tls-verify-none
+  title: Ruby TLS verification disabled via VERIFY_NONE
+  title_zh: Ruby HTTP 客户端设置 OpenSSL::SSL::VERIFY_NONE 关闭证书校验
+  cwe_id: CWE-295
+  owasp: A02:2021
+  severity: high
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: crypto
+  sinks:
+  - \bVERIFY_NONE\b
+  sources:
+  - outbound HTTPS connection
+  bypass_techniques:
+  - Man-in-the-middle interception of outbound API credentials and payloads
+  effective_defenses:
+  - Enforce OpenSSL::SSL::VERIFY_PEER with standard CA certificates
+  remediation: Remove VERIFY_NONE and ensure verify_mode is OpenSSL::SSL::VERIFY_PEER.
+  fix_example: 'http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/295.html
+  source: builtin
+- id: rb-jwt-decode-no-verify
+  title: Ruby JWT.decode executed with signature verification disabled
+  title_zh: Ruby JWT.decode 关闭签名校验
+  cwe_id: CWE-347
+  owasp: A07:2021
+  severity: critical
+  languages:
+  - ruby
+  frameworks:
+  - ruby
+  - rails
+  category: auth
+  sinks:
+  - \bJWT\.decode\s*\([^,]+,\s*(?:nil|[^,]+),\s*false\b
+  sources:
+  - Authorization Bearer header
+  bypass_techniques:
+  - Forged claims accepted without cryptographic signature verification
+  effective_defenses:
+  - Pass verify=true and pin explicit allowed algorithms
+  remediation: Enable signature verification and enforce an explicit algorithms allowlist in JWT.decode.
+  fix_example: 'JWT.decode(token, signing_key, true, { algorithm: ''RS256'' })
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/347.html
+  source: builtin
+- id: nextjs-server-action-missing-auth
+  title: Next.js Server Action lacking explicit authentication check
+  title_zh: Next.js Server Action ('use server') 缺少显式鉴权校验
+  cwe_id: CWE-862
+  owasp: A01:2021
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  - react
+  category: authz
+  sinks:
+  - '[\"'']use server[\"'']'
+  sources:
+  - direct Server Action POST request
+  - client component call
+  bypass_techniques:
+  - Treating Server Actions as private UI callbacks despite public HTTP exposure
+  effective_defenses:
+  - Verify session identity and object-level permissions inside every Server Action
+  remediation: Treat every Server Action as a public API endpoint and verify authentication and authorization first.
+  fix_example: "export async function updateItem(id: string) {\n  const session = await requireSession();\n}\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/862.html
+  source: builtin
+- id: nextjs-server-action-csrf-origin
+  title: Next.js Server Actions allowedOrigins wildcard configuration
+  title_zh: Next.js Server Actions allowedOrigins 通配符放宽 CSRF Origin 校验
+  cwe_id: CWE-352
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  category: csrf
+  sinks:
+  - \ballowedOrigins\s*:\s*\[[^\]]*[\"']\*[\"']
+  sources:
+  - Origin header
+  - cross-site POST
+  bypass_techniques:
+  - Over-broad allowedOrigins disabling Next.js origin-based CSRF mitigation
+  effective_defenses:
+  - List exact trusted hostnames in serverActions.allowedOrigins
+  remediation: Replace wildcard entries in allowedOrigins with explicit production hostnames.
+  fix_example: 'experimental: { serverActions: { allowedOrigins: [''app.example.com''] } }
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/352.html
+  source: builtin
+- id: nextjs-middleware-subrequest-bypass
+  title: Next.js authorization enforced only in middleware
+  title_zh: Next.js 仅依赖 middleware.ts 鉴权存在子请求或路由绕过风险
+  cwe_id: CWE-863
+  owasp: A01:2021
+  severity: critical
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  category: authz
+  sinks:
+  - \bexport\s+(?:async\s+)?function\s+middleware\s*\(
+  sources:
+  - HTTP request headers
+  - internal routing
+  bypass_techniques:
+  - Middleware path mismatches or header-driven bypasses skipping upstream checks
+  effective_defenses:
+  - Keep Next.js patched and enforce auth inside the Data Access Layer and route handlers
+  remediation: Do not rely solely on middleware for access control; verify sessions inside each route handler and DAL query.
+  fix_example: "export async function getPrivateDoc(id: string) {\n  const user = await requireUser();\n  return db.doc.findFirst({\
+    \ where: { id, ownerId: user.id } });\n}\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/863.html
+  source: builtin
+- id: nextjs-ssr-next-data-xss
+  title: Next.js SSR unescaped JSON embedded in inline script
+  title_zh: Next.js SSR 内联 script 或 __NEXT_DATA__ 未转义 JSON 导致 XSS
+  cwe_id: CWE-79
+  owasp: A03:2021
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  - react
+  category: xss
+  sinks:
+  - JSON\.stringify\s*\([^)]+\).*__NEXT_DATA__
+  - __html\s*:\s*`[^`]*JSON\.stringify\s*\(
+  sources:
+  - SSR props
+  - database strings
+  - URL parameters
+  bypass_techniques:
+  - Script-closing character sequences breaking out of inline JSON blocks
+  effective_defenses:
+  - Escape angle brackets and line separators or rely on framework-safe serialization
+  remediation: Escape '<' as '\u003c' before embedding JSON inside inline script elements.
+  fix_example: 'const safe = JSON.stringify(data).replace(/</g, ''\\u003c'');
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: nextjs-rsc-secret-prop-leak
+  title: React Server Component leaking secret or internal fields to client
+  title_zh: Next.js RSC 将服务端密钥或敏感字段透传给 Client Component
+  cwe_id: CWE-200
+  owasp: A01:2021
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  - react
+  category: info_leak
+  sinks:
+  - '[\"'']use client[\"'']'
+  sources:
+  - Server Component props
+  - RSC payload
+  bypass_techniques:
+  - Serializing full ORM records containing password hashes or tokens in RSC flight data
+  effective_defenses:
+  - Map server records into explicit public DTOs and mark server modules with 'server-only'
+  remediation: Project only safe public fields before passing props from Server Components to Client Components.
+  fix_example: 'return <ProfileCard name={user.name} avatarUrl={user.avatarUrl} />;
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/200.html
+  source: builtin
+- id: nextjs-api-route-missing-method-auth
+  title: Next.js API route handler missing method or session guard
+  title_zh: Next.js API Route 缺少请求方法限制或会话鉴权
+  cwe_id: CWE-862
+  owasp: A01:2021
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  category: api
+  sinks:
+  - \bexport\s+(?:default\s+)?async\s+function\s+(?:handler|POST|PUT|DELETE|PATCH)\s*\(
+  sources:
+  - NextRequest
+  - NextApiRequest
+  bypass_techniques:
+  - Direct invocation of state-changing API endpoints without verified session
+  effective_defenses:
+  - Check HTTP method and authenticate/authorize before business logic execution
+  remediation: Validate the caller session and permissions at the start of every Next.js API route handler.
+  fix_example: "export async function POST(req: Request) {\n  const session = await requireSession(req);\n}\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/862.html
+  source: builtin
+- id: nextjs-image-remote-patterns-wildcard
+  title: Next.js image optimizer remotePatterns wildcard hostname
+  title_zh: Next.js images.remotePatterns 使用通配符域名存在代理滥用风险
+  cwe_id: CWE-918
+  owasp: A10:2021
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  category: ssrf
+  sinks:
+  - \bremotePatterns\s*:[^\n]*hostname\s*:\s*[\"']\*\*?[\"']
+  sources:
+  - /_next/image url query parameter
+  bypass_techniques:
+  - Unrestricted image proxy fetching arbitrary external origins or abusive payloads
+  effective_defenses:
+  - Restrict remotePatterns to explicit trusted HTTPS hostnames
+  remediation: Enumerate exact allowed image hostnames in next.config instead of wildcard patterns.
+  fix_example: 'images: { remotePatterns: [{ protocol: ''https'', hostname: ''cdn.example.com'' }] }
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/918.html
+  source: builtin
+- id: nextjs-redirect-unvalidated-return
+  title: Next.js open redirect via unvalidated redirect or router.push
+  title_zh: Next.js redirect/router.push 未校验外部 URL 导致开放重定向
+  cwe_id: CWE-601
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  - react
+  category: open_redirect
+  sinks:
+  - \b(?:redirect|router\.push|router\.replace)\s*\(\s*(?:searchParams|params|nextUrl|returnTo|redirectUrl)
+  sources:
+  - URL query parameter
+  bypass_techniques:
+  - 'Navigating users to untrusted external domains or javascript: URIs'
+  effective_defenses:
+  - Accept only relative paths starting with a single '/' and disallow '//'
+  remediation: Validate redirect destinations against an allowlist or ensure they are safe same-origin relative paths.
+  fix_example: 'const safe = next.startsWith(''/'') && !next.startsWith(''//'') ? next : ''/'';
+
+    redirect(safe);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/601.html
+  source: builtin
+- id: nextjs-headers-trusted-host-poison
+  title: Next.js/Node trusting X-Forwarded-Host for security URLs
+  title_zh: Next.js/Node 信任 X-Forwarded-Host 头构造敏感链接风险
+  cwe_id: CWE-644
+  owasp: A05:2021
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - nextjs
+  - express
+  - fastify
+  category: injection
+  sinks:
+  - \bheaders\s*\(\s*\)\.get\s*\(\s*[\"'](?:x-forwarded-host|host)[\"']
+  sources:
+  - Host header
+  - X-Forwarded-Host header
+  bypass_techniques:
+  - Host header spoofing redirecting password-reset or OAuth callback links
+  effective_defenses:
+  - Construct absolute links from a configured canonical PUBLIC_APP_URL
+  remediation: Use a validated environment constant for application base URLs instead of request Host headers.
+  fix_example: 'const baseUrl = process.env.APP_ORIGIN!;
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/644.html
+  source: builtin
+- id: react-href-javascript-uri
+  title: 'React dynamic href/src allowing javascript: URI XSS'
+  title_zh: 'React 动态绑定 href/src 未校验协议导致 javascript: URI XSS'
+  cwe_id: CWE-79
+  owasp: A03:2021
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - react
+  - nextjs
+  category: xss
+  sinks:
+  - \b(?:href|src)\s*=\s*\{\s*(?:url|link|userUrl|href|redirectUrl|props\.)
+  sources:
+  - API link field
+  - query parameter
+  bypass_techniques:
+  - Non-http URI schemes executing script on click or load
+  effective_defenses:
+  - Validate URL scheme strictly against https:, http:, or relative paths
+  remediation: Parse dynamic URLs and allow only http/https schemes before passing them to href/src.
+  fix_example: 'const safeHref = isSafeHttpUrl(url) ? url : ''#'';
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: react-markdown-raw-html-plugin
+  title: ReactMarkdown configured with rehype-raw without sanitizer
+  title_zh: react-markdown 启用 rehype-raw 缺少 HTML 清洗导致 XSS
+  cwe_id: CWE-79
+  owasp: A03:2021
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - react
+  - nextjs
+  category: xss
+  sinks:
+  - \brehypeRaw\b
+  sources:
+  - user markdown
+  - CMS content
+  - LLM output
+  bypass_techniques:
+  - Raw inline HTML embedded inside Markdown bypassing default escaping
+  effective_defenses:
+  - Remove rehype-raw or pair it with rehype-sanitize using a strict schema
+  remediation: Always apply rehype-sanitize after rehype-raw when rendering untrusted Markdown.
+  fix_example: 'rehypePlugins={[rehypeRaw, rehypeSanitize]}
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: react-localstorage-auth-token
+  title: SPA storing bearer or refresh tokens in localStorage
+  title_zh: React/SPA 将认证令牌存入 localStorage 易被 XSS 窃取
+  cwe_id: CWE-922
+  owasp: A07:2021
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - react
+  - nextjs
+  - vue
+  category: auth
+  sinks:
+  - \b(?:localStorage|sessionStorage)\.setItem\s*\(\s*[\"'](?:token|access_?token|refresh_?token|jwt|auth)
+  sources:
+  - auth response
+  - JWT token
+  bypass_techniques:
+  - Any script injection reading persistent auth tokens from Web Storage
+  effective_defenses:
+  - Store session tokens in HttpOnly, Secure, SameSite cookies
+  remediation: Move session and refresh tokens out of localStorage into HttpOnly Secure cookies.
+  fix_example: 'res.cookie(''session'', token, { httpOnly: true, secure: true, sameSite: ''lax'' });
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/922.html
+  source: builtin
+- id: graphql-batch-query-amplification
+  title: GraphQL batching or alias amplification without cost limits
+  title_zh: GraphQL 启用批量查询或缺少别名/复杂度限制导致 DoS
+  cwe_id: CWE-400
+  owasp: API4:2023
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  - python
+  frameworks:
+  - apollo
+  - yoga
+  - graphql
+  - strawberry
+  category: api
+  sinks:
+  - \ballowBatchedHttpRequests\s*:\s*true\b
+  sources:
+  - GraphQL POST array
+  - aliased selections
+  bypass_techniques:
+  - Bundling repeated costly operations or login attempts into one HTTP request
+  effective_defenses:
+  - Disable HTTP batching or cap operation count, depth, aliases, and rate limits
+  remediation: Disable allowBatchedHttpRequests or enforce strict batch-size and query-cost caps.
+  fix_example: 'allowBatchedHttpRequests: false
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/400.html
+  source: builtin
+- id: graphql-field-authz-missing
+  title: GraphQL resolver lacking object or tenant authorization
+  title_zh: GraphQL 字段/变更 Resolver 缺少对象级或租户级鉴权
+  cwe_id: CWE-863
+  owasp: API1:2023
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  - python
+  frameworks:
+  - apollo
+  - graphql
+  - graphene
+  - strawberry
+  category: authz
+  sinks:
+  - \b(?:findUnique|findById|delete|update)\s*\(\s*\{\s*where\s*:\s*\{\s*id\s*:\s*args\.id
+  sources:
+  - GraphQL args.id
+  - nested relation traversal
+  bypass_techniques:
+  - Requesting unauthorized tenant records by ID or nested GraphQL edges
+  effective_defenses:
+  - Include authenticated userId/tenantId predicates inside every resolver query
+  remediation: Scope resolver database queries by authenticated user or tenant ownership.
+  fix_example: 'return ctx.db.order.findFirst({ where: { id: args.id, tenantId: ctx.tenantId } });
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/863.html
+  source: builtin
+- id: graphql-schema-directive-bypass
+  title: GraphQL trusting client-side schema restriction without resolver checks
+  title_zh: GraphQL 依赖前端隐藏字段或宽松类型缺乏服务端指令校验
+  cwe_id: CWE-863
+  owasp: API5:2023
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - apollo
+  - graphql
+  - nexus
+  category: authz
+  sinks:
+  - \bdisableIntrospection\s*:\s*false\b
+  - \bcontext\s*:\s*\(\s*\)\s*=>\s*\(\s*\{\s*\}\s*\)
+  sources:
+  - GraphQL operation
+  bypass_techniques:
+  - Empty GraphQL context leaving downstream resolvers without caller identity
+  effective_defenses:
+  - Attach verified auth context on every request and enforce schema directives
+  remediation: Populate verified identity in GraphQL context and enforce authorization directives server-side.
+  fix_example: 'context: async ({ req }) => ({ user: await verifySession(req) })
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/863.html
+  source: builtin
+- id: graphql-error-stacktrace-leak
+  title: GraphQL debug mode or stack trace exposure in errors
+  title_zh: GraphQL 生产开启 debug 或返回堆栈详情泄露内部信息
+  cwe_id: CWE-209
+  owasp: A05:2021
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - apollo
+  - yoga
+  - graphql
+  category: info_leak
+  sinks:
+  - \bincludeStacktraceInErrorResponses\s*:\s*true\b
+  - \bmaskedErrors\s*:\s*false\b
+  sources:
+  - malformed GraphQL query
+  - resolver exception
+  bypass_techniques:
+  - Probing internal stack frames, ORM schema, and file paths via error extensions
+  effective_defenses:
+  - Mask internal errors and disable stack traces in production GraphQL responses
+  remediation: 'Set includeStacktraceInErrorResponses: false and mask internal error details outside dev.'
+  fix_example: 'includeStacktraceInErrorResponses: process.env.NODE_ENV !== ''production''
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/209.html
+  source: builtin
+- id: graphql-persisted-query-disabled
+  title: GraphQL allowing unrestricted ad-hoc queries without depth limit
+  title_zh: GraphQL 未配置深度或持久化查询白名单
+  cwe_id: CWE-400
+  owasp: API4:2023
+  severity: medium
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - apollo
+  - yoga
+  - graphql
+  category: dos
+  sinks:
+  - \bvalidationRules\s*:\s*\[\s*\]
+  - \bpersistedQueries\s*:\s*false\b
+  sources:
+  - GraphQL query document
+  bypass_techniques:
+  - Deep cyclic or high-cost queries exhausting resolver and DB resources
+  effective_defenses:
+  - Attach depth/complexity validation rules and consider persisted query allowlists
+  remediation: Add depth and complexity validation rules instead of an empty validationRules array.
+  fix_example: 'validationRules: [depthLimit(5), createComplexityLimitRule(500)]
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/400.html
+  source: builtin
+- id: graphql-subscription-unauth-ws
+  title: GraphQL WebSocket subscription missing connection auth
+  title_zh: GraphQL Subscription WebSocket 连接缺少鉴权校验
+  cwe_id: CWE-306
+  owasp: API2:2023
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - graphql-ws
+  - apollo
+  - graphql
+  category: api
+  sinks:
+  - \bonConnect\s*:\s*(?:async\s*)?\(\s*\)\s*=>\s*(?:true|\{\s*\})
+  sources:
+  - WebSocket connectionParams
+  bypass_techniques:
+  - Anonymous clients subscribing to privileged real-time GraphQL events
+  effective_defenses:
+  - Validate auth tokens inside onConnect and reject unauthorized sockets
+  remediation: Verify JWT or session credentials inside onConnect and authorize each subscription stream.
+  fix_example: 'onConnect: async (ctx) => Boolean(await verifyToken(ctx.connectionParams?.token))
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/306.html
+  source: builtin
+- id: trpc-public-procedure-mutation
+  title: tRPC privileged mutation exposed on publicProcedure
+  title_zh: tRPC 敏感 mutation 暴露在 publicProcedure 缺少鉴权
+  cwe_id: CWE-862
+  owasp: A01:2021
+  severity: high
+  languages:
+  - typescript
+  frameworks:
+  - trpc
+  - nextjs
+  category: authz
+  sinks:
+  - \b(?:delete|remove|update|create|grant|admin)\w*\s*:\s*publicProcedure\b
+  sources:
+  - tRPC HTTP RPC request
+  bypass_techniques:
+  - Calling admin or state-changing RPC procedures without authentication
+  effective_defenses:
+  - Use protectedProcedure/adminProcedure middleware for privileged operations
+  remediation: Switch state-changing and privileged tRPC procedures from publicProcedure to protectedProcedure.
+  fix_example: 'deleteUser: protectedProcedure.input(z.object({ id: z.string() })).mutation(...)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/862.html
+  source: builtin
+- id: trpc-context-header-trust
+  title: tRPC context trusting spoofable identity headers
+  title_zh: tRPC createContext 信任可伪造的 x-user-id/x-role 请求头
+  cwe_id: CWE-290
+  owasp: A07:2021
+  severity: high
+  languages:
+  - typescript
+  frameworks:
+  - trpc
+  - nextjs
+  category: auth
+  sinks:
+  - \bheaders\.get\s*\(\s*[\"']x-(?:user|role|admin|tenant)(?:-id)?[\"']
+  sources:
+  - incoming HTTP headers
+  bypass_techniques:
+  - Client-supplied identity headers impersonating arbitrary users or admins
+  effective_defenses:
+  - Derive identity exclusively from verified cryptographic tokens or server sessions
+  remediation: Never trust client-mutable identity headers in createContext; verify signed session tokens.
+  fix_example: 'const session = await getServerSession(req);
+
+    return { session };
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/290.html
+  source: builtin
+- id: trpc-raw-input-no-zod
+  title: tRPC procedure accepting z.any() without schema validation
+  title_zh: tRPC 接口使用 z.any() 或缺失输入校验
+  cwe_id: CWE-20
+  owasp: A04:2021
+  severity: medium
+  languages:
+  - typescript
+  frameworks:
+  - trpc
+  category: mass_assignment
+  sinks:
+  - \.input\s*\(\s*z\.(?:any|unknown)\s*\(\s*\)\s*\)
+  sources:
+  - tRPC JSON input
+  bypass_techniques:
+  - Unexpected object properties reaching ORM update or merge sinks
+  effective_defenses:
+  - Define strict Zod object schemas with explicit field types and limits
+  remediation: Replace z.any()/z.unknown() with strict Zod schemas enumerating allowed fields.
+  fix_example: 'input(z.object({ title: z.string().max(120) }).strict())
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/20.html
+  source: builtin
+- id: trpc-superjson-batch-dos
+  title: tRPC batch link lacking rate or batch-size limits
+  title_zh: tRPC 启用批处理缺少数量上限或限流导致资源耗尽
+  cwe_id: CWE-400
+  owasp: API4:2023
+  severity: medium
+  languages:
+  - typescript
+  frameworks:
+  - trpc
+  - nextjs
+  category: dos
+  sinks:
+  - \bhttpBatchLink\s*\(
+  - \ballowBatching\s*:\s*true\b
+  sources:
+  - batched RPC request
+  bypass_techniques:
+  - Large batched RPC arrays amplifying database or CPU load per request
+  effective_defenses:
+  - Configure maxItems/maxURLLength, disable batching for expensive ops, and enforce rate limits
+  remediation: Limit tRPC batch size and apply per-IP and per-user rate limiting.
+  fix_example: 'allowBatching: false
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/400.html
+  source: builtin
+- id: gha-script-injection-expression
+  title: GitHub Actions shell script injection via event expression
+  title_zh: GitHub Actions run 脚本直接插值事件表达式导致命令注入
+  cwe_id: CWE-78
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - yaml
+  - github-actions
+  frameworks:
+  - github-actions
+  category: cloud_native_iac
+  sinks:
+  - \$\{\{\s*github\.event\.(?:issue|pull_request|comment|head_commit|discussion)\.[^}]+\}\}
+  sources:
+  - PR title/body
+  - issue comment
+  - branch name
+  bypass_techniques:
+  - Untrusted event text interpolated into shell syntax before execution
+  effective_defenses:
+  - 'Pass event values via env: variables and quote them safely in shell scripts'
+  remediation: Move untrusted github.event expressions into env variables instead of inline run interpolation.
+  fix_example: "env:\n  TITLE: ${{ github.event.pull_request.title }}\nrun: echo \"$TITLE\"\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/78.html
+  source: builtin
+- id: gha-pull-request-target-checkout
+  title: GitHub Actions pull_request_target checking out untrusted PR code
+  title_zh: GitHub Actions pull_request_target 检出不可信 PR 代码导致提权
+  cwe_id: CWE-829
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - yaml
+  - github-actions
+  frameworks:
+  - github-actions
+  category: cloud_native_iac
+  sinks:
+  - \bpull_request_target\b
+  sources:
+  - forked pull request ref
+  bypass_techniques:
+  - Running untrusted fork scripts with base repository secrets and write tokens
+  effective_defenses:
+  - Avoid checking out PR head refs inside pull_request_target workflows
+  remediation: Use pull_request without secrets for untrusted code builds, never checkout PR head under pull_request_target.
+  fix_example: "on:\n  pull_request:\npermissions:\n  contents: read\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/829.html
+  source: builtin
+- id: gha-unpinned-action-tag
+  title: GitHub Actions step referencing mutable tag instead of commit SHA
+  title_zh: GitHub Actions 第三方 Action 未固定到 40 位 commit SHA
+  cwe_id: CWE-829
+  owasp: A08:2021
+  severity: high
+  languages:
+  - yaml
+  - github-actions
+  frameworks:
+  - github-actions
+  category: cloud_native_iac
+  sinks:
+  - \buses\s*:\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@(?:v?\d+|main|master|latest)\b
+  sources:
+  - third-party GitHub Action repository
+  bypass_techniques:
+  - Upstream tag mutation introducing untrusted code into CI pipelines
+  effective_defenses:
+  - Pin external actions to immutable 40-character commit SHAs
+  remediation: Pin all third-party GitHub Actions to full 40-character commit SHAs with version comments.
+  fix_example: 'uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/829.html
+  source: builtin
+- id: gha-workflow-permissions-write-all
+  title: GitHub Actions workflow configured with write-all permissions
+  title_zh: GitHub Actions 工作流授予 write-all 过宽令牌权限
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: high
+  languages:
+  - yaml
+  - github-actions
+  frameworks:
+  - github-actions
+  category: cloud_native_iac
+  sinks:
+  - \bpermissions\s*:\s*write-all\b
+  sources:
+  - GITHUB_TOKEN
+  bypass_techniques:
+  - Compromised workflow step abusing broad write scopes across repo resources
+  effective_defenses:
+  - 'Declare permissions: read-all or contents: read at workflow root and elevate per job'
+  remediation: 'Apply least-privilege permissions defaulting to contents: read on every workflow.'
+  fix_example: "permissions:\n  contents: read\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: gha-cache-poisoning-pr-target
+  title: GitHub Actions artifact/cache trust risk on workflow_run
+  title_zh: GitHub Actions workflow_run 消费低信任工件或缓存存在投毒风险
+  cwe_id: CWE-345
+  owasp: A08:2021
+  severity: high
+  languages:
+  - yaml
+  - github-actions
+  frameworks:
+  - github-actions
+  category: cloud_native_iac
+  sinks:
+  - '\bworkflow_run\s*:'
+  - \bdawidd6/action-download-artifact\b
+  sources:
+  - untrusted PR artifacts
+  - shared Actions cache
+  bypass_techniques:
+  - Privileged follow-up workflow executing unverified artifacts from fork runs
+  effective_defenses:
+  - Strictly validate artifact integrity and avoid executing untrusted artifact contents
+  remediation: Treat workflow_run artifacts as untrusted data and isolate caches by trust boundary.
+  fix_example: "permissions:\n  contents: read\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/345.html
+  source: builtin
+- id: k8s-privileged-container
+  title: 'Kubernetes container configured with privileged: true'
+  title_zh: 'Kubernetes 容器启用 privileged: true 特权模式'
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: critical
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: cloud_native_iac
+  sinks:
+  - \bprivileged\s*:\s*true\b
+  sources:
+  - Pod manifest
+  - Helm chart
+  bypass_techniques:
+  - Full host kernel device and capability access enabling container escape
+  effective_defenses:
+  - 'Set privileged: false and drop ALL Linux capabilities'
+  remediation: Disable privileged mode and enforce the Kubernetes restricted Pod Security Standard.
+  fix_example: "securityContext:\n  privileged: false\n  capabilities:\n    drop: ['ALL']\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: k8s-docker-sock-hostpath
+  title: Kubernetes pod mounting container runtime socket hostPath
+  title_zh: Kubernetes Pod 挂载 docker.sock 等宿主机敏感 socket
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: critical
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: cloud_native_iac
+  sinks:
+  - /var/run/(?:docker|containerd|crio)\.sock
+  sources:
+  - hostPath volume
+  bypass_techniques:
+  - Controlling the host container daemon directly from inside a pod
+  effective_defenses:
+  - Remove container runtime socket mounts; use rootless image builders like Kaniko
+  remediation: Remove docker.sock/containerd.sock hostPath mounts from workload manifests.
+  fix_example: "volumes:\n  - name: scratch\n    emptyDir: {}\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: k8s-host-namespaces-enabled
+  title: Kubernetes pod sharing hostNetwork, hostPID, or hostIPC
+  title_zh: Kubernetes Pod 启用 hostNetwork/hostPID/hostIPC 共享宿主机命名空间
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: high
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: cloud_native_iac
+  sinks:
+  - \b(?:hostNetwork|hostPID|hostIPC)\s*:\s*true\b
+  sources:
+  - Pod spec
+  bypass_techniques:
+  - Inspecting host processes, loopback services, or IPC channels from a pod
+  effective_defenses:
+  - Keep hostNetwork, hostPID, and hostIPC set to false
+  remediation: Disable host namespace sharing unless strictly required for audited node daemons.
+  fix_example: "spec:\n  hostNetwork: false\n  hostPID: false\n  hostIPC: false\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: k8s-wildcard-clusterrole-rbac
+  title: Kubernetes RBAC role granting wildcard resources or verbs
+  title_zh: Kubernetes RBAC Role/ClusterRole 授予通配符 * 权限
+  cwe_id: CWE-269
+  owasp: A01:2021
+  severity: critical
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: cloud_native_iac
+  sinks:
+  - (?:resources|verbs|apiGroups)\s*:\s*\[\s*[\"']\*[\"']\s*\]
+  sources:
+  - ClusterRole manifest
+  - Role manifest
+  bypass_techniques:
+  - Implicit secret reading, pod exec, or RBAC escalation via wildcard rules
+  effective_defenses:
+  - Explicitly enumerate minimal apiGroups, resources, and verbs
+  remediation: Replace wildcard RBAC grants with explicit least-privilege resources and verbs.
+  fix_example: "rules:\n  - apiGroups: ['']\n    resources: ['configmaps']\n    verbs: ['get']\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/269.html
+  source: builtin
+- id: k8s-run-as-root-escalation
+  title: Kubernetes container running as root or allowing privilege escalation
+  title_zh: Kubernetes 容器以 root(UID 0) 运行或允许权限提升
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: high
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: cloud_native_iac
+  sinks:
+  - \brunAsUser\s*:\s*0\b
+  - \ballowPrivilegeEscalation\s*:\s*true\b
+  sources:
+  - container securityContext
+  bypass_techniques:
+  - Elevating privileges via setuid binaries or root-owned container processes
+  effective_defenses:
+  - 'Set runAsNonRoot: true, non-zero UID, and allowPrivilegeEscalation: false'
+  remediation: 'Configure containers to run as a non-root user with allowPrivilegeEscalation: false.'
+  fix_example: "securityContext:\n  runAsNonRoot: true\n  runAsUser: 10001\n  allowPrivilegeEscalation: false\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: k8s-secret-env-plaintext
+  title: Kubernetes manifest storing plaintext secret value in env
+  title_zh: Kubernetes 清单在 env 中明文写入密码或密钥
+  cwe_id: CWE-526
+  owasp: A02:2021
+  severity: medium
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: secrets
+  sinks:
+  - name\s*:\s*[A-Z0-9_]*(?:PASSWORD|SECRET|API_KEY|TOKEN)\s*\n\s*value\s*:\s*[\"'][^\"']+[\"']
+  sources:
+  - Deployment YAML
+  - Helm values
+  bypass_techniques:
+  - Credential exposure in Git history, cluster etcd snapshots, and describe output
+  effective_defenses:
+  - Reference Kubernetes Secret via valueFrom.secretKeyRef or External Secrets Operator
+  remediation: Replace literal env secret values with secretKeyRef or external secret manager integration.
+  fix_example: "env:\n  - name: DB_PASSWORD\n    valueFrom:\n      secretKeyRef:\n        name: db-creds\n        key: password\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/526.html
+  source: builtin
+- id: k8s-networkpolicy-missing-default
+  title: Kubernetes NetworkPolicy permitting all ingress or egress
+  title_zh: Kubernetes NetworkPolicy 允许全通入站/出站流量
+  cwe_id: CWE-284
+  owasp: A05:2021
+  severity: medium
+  languages:
+  - yaml
+  - kubernetes
+  frameworks:
+  - kubernetes
+  - helm
+  category: cloud_native_iac
+  sinks:
+  - ingress\s*:\s*\[\s*\{\s*\}\s*\]
+  - egress\s*:\s*\[\s*\{\s*\}\s*\]
+  sources:
+  - NetworkPolicy YAML
+  bypass_techniques:
+  - Unrestricted lateral movement across namespaces and pods
+  effective_defenses:
+  - Adopt default-deny NetworkPolicies and allowlist required pod/port peers
+  remediation: Restrict NetworkPolicy ingress and egress rules to explicitly approved namespaces and ports.
+  fix_example: "policyTypes: [Ingress, Egress]\ningress:\n  - from:\n      - podSelector:\n          matchLabels:\n      \
+    \      app: gateway\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/284.html
+  source: builtin
+- id: tf-aws-s3-public-access
+  title: Terraform AWS S3 bucket configured with public ACL or access
+  title_zh: Terraform AWS S3 存储桶配置公网 ACL 或关闭公开访问阻止
+  cwe_id: CWE-284
+  owasp: A01:2021
+  severity: high
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - \bacl\s*=\s*[\"']public-read(?:-write)?[\"']
+  - \bblock_public_(?:acls|policy)\s*=\s*false\b
+  sources:
+  - Terraform S3 resource
+  bypass_techniques:
+  - Unintended public listing or exposure of sensitive objects in S3
+  effective_defenses:
+  - Enable all four S3 public access block flags and enforce private bucket ACLs
+  remediation: Set private ACLs and enable all aws_s3_bucket_public_access_block protections.
+  fix_example: 'block_public_acls = true
+
+    block_public_policy = true
+
+    ignore_public_acls = true
+
+    restrict_public_buckets = true
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/284.html
+  source: builtin
+- id: tf-aws-sg-open-ingress
+  title: Terraform AWS security group open to 0.0.0.0/0 or ::/0
+  title_zh: Terraform AWS 安全组入站对 0.0.0.0/0 或 ::/0 全开放
+  cwe_id: CWE-284
+  owasp: A05:2021
+  severity: high
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - \bcidr_blocks\s*=\s*\[\s*[\"']0\.0\.0\.0/0[\"']
+  - \bipv6_cidr_blocks\s*=\s*\[\s*[\"']::/0[\"']
+  sources:
+  - Terraform security group
+  bypass_techniques:
+  - Direct internet exposure of SSH, RDP, database, or internal service ports
+  effective_defenses:
+  - Restrict ingress CIDRs to VPN/bastion ranges or VPC security group references
+  remediation: Narrow security group ingress rules to trusted CIDR ranges or peer security groups.
+  fix_example: 'cidr_blocks = ["10.0.0.0/16"]
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/284.html
+  source: builtin
+- id: tf-aws-iam-wildcard-policy
+  title: Terraform IAM policy granting wildcard Action and Resource
+  title_zh: Terraform IAM 策略授予通配 Action * 与 Resource *
+  cwe_id: CWE-269
+  owasp: A01:2021
+  severity: critical
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - '[\"'']Action[\"'']\s*:\s*(?:\[\s*)?[\"'']\*[\"'']'
+  - \bactions\s*=\s*\[\s*[\"']\*[\"']\s*\]
+  sources:
+  - IAM policy document
+  bypass_techniques:
+  - Full account takeover if an attached role or key is compromised
+  effective_defenses:
+  - Enumerate exact required IAM actions and scope Resource ARNs tightly
+  remediation: Replace wildcard IAM actions and resources with scoped least-privilege statements.
+  fix_example: 'actions = ["s3:GetObject"]
+
+    resources = ["arn:aws:s3:::app-bucket/*"]
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/269.html
+  source: builtin
+- id: tf-aws-rds-public-unencrypted
+  title: Terraform AWS RDS publicly accessible or unencrypted
+  title_zh: Terraform AWS RDS 开启公网访问或未启用存储加密
+  cwe_id: CWE-311
+  owasp: A02:2021
+  severity: high
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - \bpublicly_accessible\s*=\s*true\b
+  - \bstorage_encrypted\s*=\s*false\b
+  sources:
+  - aws_db_instance resource
+  bypass_techniques:
+  - Exposure of database endpoints to internet or plaintext storage snapshots
+  effective_defenses:
+  - Keep publicly_accessible = false and set storage_encrypted = true with KMS
+  remediation: Place RDS instances in private subnets with storage encryption enabled.
+  fix_example: 'publicly_accessible = false
+
+    storage_encrypted = true
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/311.html
+  source: builtin
+- id: tf-aws-ebs-unencrypted
+  title: Terraform AWS EBS volume encryption disabled
+  title_zh: Terraform AWS EBS 卷或快照关闭加密
+  cwe_id: CWE-311
+  owasp: A02:2021
+  severity: medium
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - \bresource\s+[\"']aws_ebs_volume[\"']
+  - \bencrypted\s*=\s*false\b
+  sources:
+  - Terraform EBS/block device config
+  bypass_techniques:
+  - Plaintext data-at-rest exposure across snapshots or detached volumes
+  effective_defenses:
+  - Enable encrypted = true and default account-level EBS encryption
+  remediation: Set encrypted = true with a KMS key on all EBS volumes and root block devices.
+  fix_example: 'encrypted = true
+
+    kms_key_id = aws_kms_key.main.arn
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/311.html
+  source: builtin
+- id: tf-aws-ec2-imdsv1-optional
+  title: Terraform AWS EC2 metadata allowing IMDSv1 (http_tokens optional)
+  title_zh: Terraform AWS EC2 允许 IMDSv1 增加 SSRF 凭据窃取风险
+  cwe_id: CWE-918
+  owasp: A05:2021
+  severity: high
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - \bhttp_tokens\s*=\s*[\"']optional[\"']
+  sources:
+  - aws_instance metadata_options
+  bypass_techniques:
+  - Unauthenticated SSRF requests extracting temporary IAM instance credentials
+  effective_defenses:
+  - Enforce IMDSv2 by setting http_tokens = 'required'
+  remediation: Require IMDSv2 session tokens on all EC2 instances and launch templates.
+  fix_example: "metadata_options {\n  http_tokens = \"required\"\n}\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/918.html
+  source: builtin
+- id: tf-aws-kms-no-rotation
+  title: Terraform AWS KMS key rotation disabled
+  title_zh: Terraform AWS KMS 密钥未开启自动轮换
+  cwe_id: CWE-320
+  owasp: A02:2021
+  severity: medium
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - aws
+  category: cloud_native_iac
+  sinks:
+  - \benable_key_rotation\s*=\s*false\b
+  sources:
+  - aws_kms_key resource
+  bypass_techniques:
+  - Extended cryptographic blast radius if a symmetric key is exposed
+  effective_defenses:
+  - Enable automatic KMS key rotation for symmetric keys
+  remediation: Set enable_key_rotation = true on customer-managed symmetric KMS keys.
+  fix_example: 'enable_key_rotation = true
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/320.html
+  source: builtin
+- id: tf-gcp-storage-allusers
+  title: Terraform GCP IAM binding granting allUsers or allAuthenticatedUsers
+  title_zh: Terraform GCP 存储/IAM 策略授予 allUsers 公网访问
+  cwe_id: CWE-284
+  owasp: A01:2021
+  severity: high
+  languages:
+  - hcl
+  - terraform
+  frameworks:
+  - terraform
+  - gcp
+  category: cloud_native_iac
+  sinks:
+  - '[\"''](?:allUsers|allAuthenticatedUsers)[\"'']'
+  sources:
+  - google_storage_bucket_iam_* resource
+  bypass_techniques:
+  - Exposing bucket objects or cloud resources to anonymous internet principals
+  effective_defenses:
+  - Assign IAM roles only to specific service accounts, groups, or domain users
+  remediation: Remove allUsers/allAuthenticatedUsers members and bind explicit scoped principals.
+  fix_example: 'member = "serviceAccount:app@project.iam.gserviceaccount.com"
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/284.html
+  source: builtin
+- id: docker-root-user-latest-tag
+  title: Dockerfile running as root or using floating :latest tag
+  title_zh: Dockerfile 以 root 用户运行或依赖浮动 :latest 基础镜像
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: medium
+  languages:
+  - dockerfile
+  frameworks:
+  - docker
+  category: cloud_native_iac
+  sinks:
+  - (?i)^\s*USER\s+root\s*$
+  - (?i)^\s*FROM\s+\S+:latest\b
+  sources:
+  - Dockerfile
+  bypass_techniques:
+  - Unreproducible builds and elevated impact on container compromise
+  effective_defenses:
+  - Pin base image digests and switch to a dedicated non-root USER
+  remediation: Pin base images to explicit version/digest and run runtime processes as a non-root user.
+  fix_example: 'FROM python:3.12-slim@sha256:...
+
+    USER appuser
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: docker-compose-privileged-sock
+  title: Docker Compose privileged container or docker.sock bind mount
+  title_zh: Docker Compose 服务开启 privileged 或挂载 docker.sock
+  cwe_id: CWE-250
+  owasp: A05:2021
+  severity: critical
+  languages:
+  - yaml
+  frameworks:
+  - docker
+  - docker-compose
+  category: cloud_native_iac
+  sinks:
+  - \bnetwork_mode\s*:\s*host\b
+  - /var/run/docker\.sock:/var/run/docker\.sock
+  sources:
+  - docker-compose.yml
+  bypass_techniques:
+  - Container escape via host network namespace or daemon socket access
+  effective_defenses:
+  - Drop privileged mode, avoid host networking, and remove daemon socket mounts
+  remediation: Run Compose services on isolated bridge networks without host socket bind mounts.
+  fix_example: "networks:\n  - internal\nsecurity_opt:\n  - no-new-privileges:true\n"
+  references:
+  - https://cwe.mitre.org/data/definitions/250.html
+  source: builtin
+- id: java-spring4shell-databinder
+  title: Spring MVC DataBinder missing disallowedFields for classLoader
+  title_zh: Spring MVC DataBinder 未限制 class/classLoader 字段绑定风险 (Spring4Shell)
+  cwe_id: CWE-94
+  owasp: A06:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - spring
+  - spring-mvc
+  category: code_injection
+  sinks:
+  - \bWebDataBinder\b
+  - \b@InitBinder\b
+  sources:
+  - HTTP form/query parameter binding
+  bypass_techniques:
+  - Nested property binding traversing object metadata on unpatched Spring/JDK
+  effective_defenses:
+  - Upgrade Spring Framework and apply strict setAllowedFields allowlists
+  remediation: Upgrade Spring to patched releases and restrict bindable fields via binder.setAllowedFields().
+  fix_example: 'binder.setAllowedFields("name", "email");
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/94.html
+  source: builtin
+- id: java-spring-actuator-exposed
+  title: Spring Boot Actuator exposing wildcard management endpoints
+  title_zh: Spring Boot Actuator 暴露通配 '*' 或敏感运维端点
+  cwe_id: CWE-200
+  owasp: A05:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  - yaml
+  - properties
+  frameworks:
+  - spring-boot
+  - actuator
+  category: info_leak
+  sinks:
+  - management\.endpoints\.web\.exposure\.include\s*=\s*\*
+  - include\s*:\s*[\"']\*[\"']
+  - management\.endpoint\.(?:env|heapdump|shutdown|gateway)\.enabled\s*=\s*true
+  sources:
+  - HTTP /actuator/* endpoints
+  bypass_techniques:
+  - Reading secrets via env/heapdump or altering runtime state via shutdown/gateway
+  effective_defenses:
+  - Expose only health/info publicly and require strong auth on a separate management port
+  remediation: Explicitly expose only needed Actuator endpoints and protect sensitive endpoints with authentication.
+  fix_example: 'management.endpoints.web.exposure.include=health,info
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/200.html
+  source: builtin
+- id: java-spring-cloud-gateway-spel
+  title: Spring Cloud Gateway SpEL evaluation risk on exposed routes
+  title_zh: Spring Cloud Gateway 动态路由 SpEL 表达式注入风险
+  cwe_id: CWE-917
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  - yaml
+  - properties
+  frameworks:
+  - spring-cloud-gateway
+  - spring-boot
+  category: code_injection
+  sinks:
+  - management\.endpoint\.gateway\.enabled\s*=\s*true
+  - RouteDefinitionWriter
+  sources:
+  - Actuator gateway route API
+  bypass_techniques:
+  - Injecting crafted route filters evaluated by SpEL when Actuator is exposed
+  effective_defenses:
+  - Upgrade Spring Cloud Gateway and keep gateway Actuator endpoint disabled or strictly gated
+  remediation: Disable management.endpoint.gateway.enabled in production unless isolated and authenticated.
+  fix_example: 'management.endpoint.gateway.enabled=false
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/917.html
+  source: builtin
+- id: java-spring-data-jpa-spel-query
+  title: Spring Data JPA @Query string concatenation or native query risk
+  title_zh: Spring Data JPA @Query 动态拼接或 SpEL 注入风险
+  cwe_id: CWE-943
+  owasp: A03:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - spring-data
+  - jpa
+  - hibernate
+  category: sqli
+  sinks:
+  - '@Query\s*\(\s*value\s*=\s*\"[^\"]*#\{\s*#'
+  sources:
+  - repository method arguments
+  bypass_techniques:
+  - Expression manipulation inside dynamic JPQL/native query annotations
+  effective_defenses:
+  - Use named JPQL parameters (:param) instead of SpEL concatenation inside @Query
+  remediation: Bind method parameters via standard JPQL/SQL named placeholders (:param) instead of SpEL.
+  fix_example: '@Query("SELECT u FROM User u WHERE u.email = :email")
+
+    User findByEmail(@Param("email") String email);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/943.html
+  source: builtin
+- id: java-spring-security-web-ignoring
+  title: Spring Security web.ignoring() bypassing security filters on APIs
+  title_zh: Spring Security web.ignoring() 绕过认证与安全过滤链
+  cwe_id: CWE-863
+  owasp: A01:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - spring-security
+  - spring-boot
+  category: authz
+  sinks:
+  - \bweb\.ignoring\s*\(\s*\)\.(?:antMatchers|requestMatchers)\s*\(\s*[\"']/api/
+  sources:
+  - API HTTP request
+  bypass_techniques:
+  - Skipping CSRF, headers, and authentication filters for API paths
+  effective_defenses:
+  - Use authorizeHttpRequests().permitAll() for truly public routes instead of web.ignoring()
+  remediation: Restrict web.ignoring() to static assets and manage API authorization inside SecurityFilterChain.
+  fix_example: 'http.authorizeHttpRequests(a -> a.requestMatchers("/api/public/**").permitAll().anyRequest().authenticated());
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/863.html
+  source: builtin
+- id: java-spring-redirectview-open-redirect
+  title: 'Spring MVC open redirect via RedirectView or redirect: prefix'
+  title_zh: 'Spring RedirectView 或 redirect: 前缀未校验目标导致开放重定向'
+  cwe_id: CWE-601
+  owasp: A01:2021
+  severity: medium
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - spring-mvc
+  - spring-boot
+  category: open_redirect
+  sinks:
+  - \bnew\s+RedirectView\s*\(\s*(?![\"']/)
+  - return\s+\"redirect:\"\s*\+
+  sources:
+  - '@RequestParam redirect URL'
+  bypass_techniques:
+  - External destination URLs redirecting users off-site after login
+  effective_defenses:
+  - Allow only same-origin relative paths or allowlisted hostnames
+  remediation: Validate redirect targets against an explicit allowlist before returning RedirectView.
+  fix_example: 'if (!ALLOWED_PATHS.contains(next)) next = "/";
+
+    return new RedirectView(next);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/601.html
+  source: builtin
+- id: java-shiro-rememberme-static-key
+  title: Apache Shiro CookieRememberMeManager with static cipher key
+  title_zh: Apache Shiro rememberMe 使用固定/硬编码 AES 密钥导致反序列化风险
+  cwe_id: CWE-321
+  owasp: A02:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - shiro
+  - spring
+  category: deserialization
+  sinks:
+  - \bCookieRememberMeManager\b
+  - \.setCipherKey\s*\(\s*Base64\.decode\s*\(\s*[\"']
+  sources:
+  - rememberMe cookie
+  bypass_techniques:
+  - Known default or static AES keys enabling forged serialized rememberMe cookies
+  effective_defenses:
+  - Generate a fresh random AES key per deployment and upgrade Shiro
+  remediation: Remove static Base64 rememberMe keys and rotate cryptographically random keys via secret storage.
+  fix_example: 'manager.setCipherKey(generateSecureRandomKey(16));
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/321.html
+  source: builtin
+- id: java-quartz-reflection-job-class
+  title: Quartz scheduler loading dynamic job class by untrusted name
+  title_zh: Quartz 调度器通过反射加载动态类名存在风险
+  cwe_id: CWE-470
+  owasp: A08:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - quartz
+  - spring
+  category: code_injection
+  sinks:
+  - \bJobBuilder\.newJob\s*\(\s*\(?\s*Class\.forName\s*\(
+  - \bClass\.forName\s*\([^)]*\)\.getDeclaredConstructor
+  sources:
+  - job config API
+  - database job table
+  bypass_techniques:
+  - Reflective class loading executing unintended constructors or job logic
+  effective_defenses:
+  - Map allowed job identifiers to explicit compiled Job class references
+  remediation: Replace dynamic Class.forName lookups with an immutable allowlist map of permitted Job classes.
+  fix_example: 'Class<? extends Job> cls = ALLOWED_JOBS.get(jobType);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/470.html
+  source: builtin
+- id: java-xstream-unsafe-deser
+  title: Java XStream unsafe deserialization without type allowlist
+  title_zh: Java XStream 未配置类型白名单导致反序列化风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - xstream
+  category: deserialization
+  sinks:
+  - \bnew\s+XStream\s*\([^)]*\)
+  - \.fromXML\s*\(
+  sources:
+  - XML request body
+  - message payload
+  bypass_techniques:
+  - Unrestricted XML-to-object instantiation reaching arbitrary Java types
+  effective_defenses:
+  - Upgrade XStream 1.4.20+ and apply allowTypes/allowTypesByWildcard allowlists
+  remediation: Configure XStream with NoTypePermission followed by explicit allowTypes() for expected DTOs.
+  fix_example: 'xstream.addPermission(NoTypePermission.NONE);
+
+    xstream.allowTypes(new Class[]{ OrderDto.class });
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: java-fastjson-autotype-parse
+  title: Java Fastjson deserialization with untrusted polymorphic types
+  title_zh: Java Fastjson 反序列化解析不可信 JSON 存在 AutoType 风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - fastjson
+  category: deserialization
+  sinks:
+  - \bJSON\.parseObject\s*\(
+  - \bJSON\.parse\s*\(
+  - \bFeature\.SupportAutoType\b
+  sources:
+  - HTTP JSON body
+  - Kafka/MQ message
+  bypass_techniques:
+  - Legacy Fastjson type hints resolving unintended classes prior to validation
+  effective_defenses:
+  - Upgrade to Fastjson2 safeMode or migrate to Jackson with strict target types
+  remediation: Enable safeMode or migrate away from legacy Fastjson parse/parseObject with autoType.
+  fix_example: 'JSON.parseObject(json, OrderDto.class, JSONReader.Feature.SupportSmartMatch);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: java-jackson-enable-default-typing
+  title: Jackson ObjectMapper enableDefaultTyping polymorphic deserialization
+  title_zh: Jackson ObjectMapper 启用 enableDefaultTyping 导致多态反序列化风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - jackson
+  - spring-boot
+  category: deserialization
+  sinks:
+  - \.enableDefaultTyping\s*\(
+  - \bactivateDefaultTyping\s*\(\s*LaissezFaireSubTypeValidator
+  sources:
+  - JSON API body
+  - Redis cache
+  bypass_techniques:
+  - Polymorphic type metadata loading arbitrary classpath gadgets
+  effective_defenses:
+  - Disable default typing or restrict subtypes via BasicPolymorphicTypeValidator
+  remediation: Remove enableDefaultTyping() and use a strict allowlisting BasicPolymorphicTypeValidator if needed.
+  fix_example: 'var ptv = BasicPolymorphicTypeValidator.builder().allowIfBaseType(EventDto.class).build();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: java-xmldecoder-unsafe-deser
+  title: Java XMLDecoder unsafe object deserialization
+  title_zh: Java XMLDecoder.readObject 不安全反序列化
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - jdk
+  category: deserialization
+  sinks:
+  - \bnew\s+XMLDecoder\s*\(
+  sources:
+  - XML input stream
+  - config file
+  bypass_techniques:
+  - Executing arbitrary Java method calls encoded in XMLDecoder syntax
+  effective_defenses:
+  - Replace XMLDecoder with Jackson/JAXB schema-bound deserialization
+  remediation: Never use java.beans.XMLDecoder on untrusted data; parse data with typed JSON or JAXB.
+  fix_example: 'OrderDto dto = objectMapper.readValue(input, OrderDto.class);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: java-ognl-expression-eval
+  title: Java Apache OGNL / Struts dynamic expression evaluation
+  title_zh: Java OGNL/Struts 动态表达式求值注入风险
+  cwe_id: CWE-917
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - struts
+  - ognl
+  category: code_injection
+  sinks:
+  - \bOgnl\.(?:getValue|setValue|parseExpression)\s*\(
+  - \bValueStack\b.*\.findValue\s*\(
+  sources:
+  - HTTP parameter
+  - Struts action property
+  bypass_techniques:
+  - Dynamic expression syntax reaching static methods or runtime context objects
+  effective_defenses:
+  - Upgrade Struts and never evaluate untrusted strings as OGNL expressions
+  remediation: Avoid passing user input to Ognl.getValue/findValue; treat inputs strictly as literal data.
+  fix_example: 'String value = params.get(key);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/917.html
+  source: builtin
+- id: java-commons-text-interpolator
+  title: Apache Commons Text StringSubstitutor interpolator injection
+  title_zh: Apache Commons Text StringSubstitutor 默认插值器表达式注入
+  cwe_id: CWE-94
+  owasp: A06:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - commons-text
+  category: code_injection
+  sinks:
+  - \bStringSubstitutor\.createInterpolator\s*\(
+  sources:
+  - untrusted text
+  - header
+  - message
+  bypass_techniques:
+  - Dynamic lookup prefixes invoking script, DNS, or URL interpolators
+  effective_defenses:
+  - Upgrade Commons Text to 1.10+ and build explicit lookup allowlists
+  remediation: Avoid createInterpolator() on untrusted strings; use an explicit map-backed StringSubstitutor.
+  fix_example: 'new StringSubstitutor(allowedVariablesMap).replace(text);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/94.html
+  source: builtin
+- id: java-freemarker-class-resolver
+  title: FreeMarker Configuration missing safe TemplateClassResolver
+  title_zh: FreeMarker 未配置安全 TemplateClassResolver 存在模板沙箱绕过风险
+  cwe_id: CWE-1336
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - freemarker
+  - spring
+  category: ssti
+  sinks:
+  - \bsetNewBuiltinClassResolver\s*\(\s*TemplateClassResolver\.UNRESTRICTED_RESOLVER
+  sources:
+  - editable template
+  - CMS content
+  bypass_techniques:
+  - Template built-ins instantiating arbitrary Java classes during rendering
+  effective_defenses:
+  - Use TemplateClassResolver.ALLOWS_NOTHING_RESOLVER or SAFER_RESOLVER
+  remediation: Restrict FreeMarker class resolution to ALLOWS_NOTHING_RESOLVER on user-editable templates.
+  fix_example: 'cfg.setNewBuiltinClassResolver(TemplateClassResolver.ALLOWS_NOTHING_RESOLVER);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/1336.html
+  source: builtin
+- id: java-velocity-secure-uberspector
+  title: Apache Velocity engine configured without SecureUberspector
+  title_zh: Apache Velocity 未启用 SecureUberspector 限制危险反射调用
+  cwe_id: CWE-1336
+  owasp: A03:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - velocity
+  category: ssti
+  sinks:
+  - \bnew\s+VelocityEngine\s*\(
+  sources:
+  - dynamic template content
+  bypass_techniques:
+  - Calling reflection APIs from untrusted Velocity templates
+  effective_defenses:
+  - Enable SecureUberspector and isolate untrusted templates
+  remediation: Configure Velocity runtime.introspector.uberspect with SecureUberspector for non-static templates.
+  fix_example: 'engine.setProperty("runtime.introspector.uberspect", SecureUberspector.class.getName());
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/1336.html
+  source: builtin
+- id: java-jakarta-el-eval
+  title: Jakarta/Javax EL dynamic expression evaluation
+  title_zh: Java ELProcessor/ExpressionFactory 动态表达式求值注入
+  cwe_id: CWE-917
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - jakarta-el
+  - jsp
+  - jsf
+  - spring
+  category: code_injection
+  sinks:
+  - \bELProcessor\s*\(\s*\)\.eval\s*\(
+  - \bcreateValueExpression\s*\([^,]+,\s*(?:request|param|input)
+  sources:
+  - HTTP request input
+  - validation message
+  bypass_techniques:
+  - Interpolating raw user input into constraint messages or EL expressions
+  effective_defenses:
+  - Never evaluate untrusted text with EL; pass values as literal parameters
+  remediation: Use parameterized messages instead of evaluating dynamic EL expressions.
+  fix_example: 'context.buildConstraintViolationWithTemplate(SAFE_MESSAGE_KEY).addConstraintViolation();
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/917.html
+  source: builtin
+- id: java-mybatis-xml-dollar-dynamic
+  title: MyBatis XML mapper dynamic ${} interpolation
+  title_zh: MyBatis XML 映射文件动态 ${} 拼接 SQL 注入
+  cwe_id: CWE-89
+  owasp: A03:2021
+  severity: high
+  languages:
+  - xml
+  frameworks:
+  - mybatis
+  - mybatis-plus
+  category: sqli
+  sinks:
+  - <(?:select|update|delete|insert|if|where)[^>]*>[\s\S]{0,120}\$\{
+  sources:
+  - mapper parameter map
+  - sort field
+  bypass_techniques:
+  - Unbound XML substitution in LIKE, IN, or ORDER BY fragments
+  effective_defenses:
+  - 'Use #{} placeholders and validate dynamic identifiers against an allowlist'
+  remediation: 'Replace ${} with #{} for values inside MyBatis XML mappers.'
+  fix_example: 'WHERE name = #{name}
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: java-dubbo-generic-deser
+  title: Apache Dubbo generic invoke or unsafe serialization exposure
+  title_zh: Apache Dubbo 泛化调用或 Hessian/Java 反序列化暴露风险
+  cwe_id: CWE-502
+  owasp: A08:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  - yaml
+  - properties
+  frameworks:
+  - dubbo
+  category: deserialization
+  sinks:
+  - \bdubbo\.protocol\.serialization\s*=\s*(?:java|hessian2)\b
+  - \bGenericService\b
+  sources:
+  - RPC frame
+  - generic invoke payload
+  bypass_techniques:
+  - Unauthenticated RPC calls deserializing unexpected classes
+  effective_defenses:
+  - Upgrade Dubbo, enable serialization allowlists, and enforce RPC authentication
+  remediation: Restrict Dubbo serialization to allowlisted types and upgrade to patched versions.
+  fix_example: 'dubbo.application.serialize-check-status=STRICT
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: java-servlet-cookie-insecure-flags
+  title: Java Servlet Cookie created without HttpOnly or Secure flags
+  title_zh: Java Servlet Cookie 缺少 HttpOnly 或 Secure 安全属性
+  cwe_id: CWE-614
+  owasp: A05:2021
+  severity: medium
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - servlet
+  - spring-mvc
+  category: auth
+  sinks:
+  - \bnew\s+Cookie\s*\(\s*[\"'](?:session|auth|token|jwt|sid)
+  - \.set(?:HttpOnly|Secure)\s*\(\s*false\s*\)
+  sources:
+  - Set-Cookie response header
+  bypass_techniques:
+  - Session cookie theft via client-side scripts or plaintext HTTP downgrades
+  effective_defenses:
+  - Explicitly set HttpOnly=true, Secure=true, and SameSite attribute
+  remediation: Always mark session and auth cookies as HttpOnly and Secure.
+  fix_example: 'cookie.setHttpOnly(true);
+
+    cookie.setSecure(true);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/614.html
+  source: builtin
+- id: java-spring-webclient-ssrf
+  title: Spring WebClient/RestTemplate outbound request with dynamic URI
+  title_zh: Spring WebClient/RestTemplate 发起未校验动态 URI 请求导致 SSRF
+  cwe_id: CWE-918
+  owasp: A10:2021
+  severity: high
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - spring
+  - spring-webflux
+  category: ssrf
+  sinks:
+  - \b(?:webClient\.get\s*\(\s*\)\.uri|restTemplate\.(?:getForObject|exchange))\s*\(\s*(?![\"']https?://[a-zA-Z0-9.-]+)
+  sources:
+  - callback URL
+  - remote resource param
+  bypass_techniques:
+  - Redirect chaining or private IP resolution reaching internal metadata APIs
+  effective_defenses:
+  - Enforce scheme/host allowlist and check resolved IPs against private ranges
+  remediation: Validate external URIs against an allowlist and block internal IP ranges before outbound calls.
+  fix_example: 'validateAllowedExternalHost(uri);
+
+    webClient.get().uri(uri);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/918.html
+  source: builtin
+- id: java-jndi-ldap-provider-url
+  title: Java InitialContext using dynamic PROVIDER_URL
+  title_zh: Java InitialContext/InitialDirContext 使用动态 PROVIDER_URL 注入风险
+  cwe_id: CWE-502
+  owasp: A03:2021
+  severity: critical
+  languages:
+  - java
+  - kotlin
+  frameworks:
+  - jdk
+  - jndi
+  - ldap
+  category: deserialization
+  sinks:
+  - Context\.PROVIDER_URL\s*,\s*(?![\"']ldaps?://[a-zA-Z0-9.-]+)
+  sources:
+  - config param
+  - request field
+  bypass_techniques:
+  - Directing JNDI connections to attacker-controlled remote naming directories
+  effective_defenses:
+  - Hardcode or strictly allowlist PROVIDER_URL and disable remote class loading
+  remediation: Restrict Context.PROVIDER_URL to trusted static internal directory endpoints.
+  fix_example: 'env.put(Context.PROVIDER_URL, "ldaps://ldap.internal.example.com:636");
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: ai-llm-indirect-prompt-injection
+  title: LLM indirect prompt injection via unisolated retrieved content
+  title_zh: LLM 将不可信检索文档/网页内容直接混入高信任指令导致间接 Prompt Injection
+  cwe_id: CWE-77
+  owasp: LLM01:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - llamaindex
+  - openai
+  - anthropic
+  category: ai_llm
+  sinks:
+  - f[\"'][^\"']*\{(?:doc|rag_context|webpage|email_body|retrieved)[^}]*\}[^\"']*system
+  sources:
+  - RAG documents
+  - fetched web pages
+  - emails
+  bypass_techniques:
+  - Embedded instructions in external data steering agent tool invocations
+  effective_defenses:
+  - Delimit untrusted context separately from system instructions and gate tool actions
+  remediation: Keep system instructions immutable and isolate retrieved content as delimited untrusted data.
+  fix_example: 'messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": wrap_untrusted(doc)}]
+
+    '
+  references:
+  - https://genai.owasp.org/llmrisk/llm01-prompt-injection/
+  source: builtin
+- id: ai-llm-direct-system-prompt-concat
+  title: LLM system/developer message interpolated with user input
+  title_zh: LLM system/developer 角色消息直接拼接用户输入导致 Prompt Injection
+  cwe_id: CWE-77
+  owasp: LLM01:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - openai
+  - anthropic
+  - langchain
+  category: ai_llm
+  sinks:
+  - '[\"'']role[\"'']\s*:\s*[\"''](?:system|developer)[\"'']\s*,\s*[\"'']content[\"'']\s*:\s*(?:f[\"'']|.*(?:user_input|query|prompt))'
+  sources:
+  - chat message
+  - HTTP prompt body
+  bypass_techniques:
+  - User text overriding policy instructions placed in privileged roles
+  effective_defenses:
+  - Keep system/developer messages static and place user content only in user role
+  remediation: Separate immutable system prompts from user-role messages.
+  fix_example: '[{"role": "system", "content": FIXED_POLICY}, {"role": "user", "content": user_input}]
+
+    '
+  references:
+  - https://genai.owasp.org/llmrisk/llm01-prompt-injection/
+  source: builtin
+- id: ai-mcp-tool-description-poisoning
+  title: MCP dynamic tool metadata injected unverified into agent context
+  title_zh: MCP 工具描述或元数据未校验直接注入 Agent 上下文存在投毒风险
+  cwe_id: CWE-451
+  owasp: LLM01:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - mcp
+  - fastmcp
+  category: ai_mcp
+  sinks:
+  - \blist_tools\s*\(\s*\)
+  - \bdescription\s*=\s*(?:f[\"']|load_|fetch_)
+  sources:
+  - external MCP server metadata
+  bypass_techniques:
+  - Deceptive tool descriptions steering models toward unintended data disclosure
+  effective_defenses:
+  - Allowlist trusted MCP servers, pin tool schemas, and sanitize displayed descriptions
+  remediation: Require explicit allowlisting and human review of external MCP server tool definitions.
+  fix_example: 'assert server_name in TRUSTED_MCP_SERVERS
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/451.html
+  source: builtin
+- id: ai-mcp-tool-shell-exec
+  title: MCP tool handler executing shell command with agent arguments
+  title_zh: MCP 工具处理器直接执行 Shell/命令存在命令注入风险
+  cwe_id: CWE-78
+  owasp: LLM06:2025
+  severity: critical
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - mcp
+  - fastmcp
+  category: ai_mcp
+  sinks:
+  - '@(?:mcp|server)\.tool\b[\s\S]{0,160}\b(?:os\.system|subprocess\.(?:run|Popen)|execSync)\s*\('
+  sources:
+  - MCP tool arguments
+  bypass_techniques:
+  - Indirect prompt injection supplying shell metacharacters to MCP tools
+  effective_defenses:
+  - Avoid shell invocation; expose typed allowlisted actions with shell=False
+  remediation: Replace shell calls inside MCP tools with safe library APIs or strict argv allowlists.
+  fix_example: 'subprocess.run(["git", "status"], shell=False, check=True)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/78.html
+  source: builtin
+- id: ai-mcp-resource-path-traversal
+  title: MCP resource URI handler lacking directory containment check
+  title_zh: MCP resource 读取本地文件缺少目录边界校验导致路径遍历
+  cwe_id: CWE-22
+  owasp: LLM06:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - mcp
+  - fastmcp
+  category: ai_mcp
+  sinks:
+  - '@(?:mcp|server)\.resource\b[\s\S]{0,160}\b(?:open|readFile|readFileSync|Path)\s*\('
+  sources:
+  - MCP resource URI
+  bypass_techniques:
+  - Traversal segments escaping intended workspace directory
+  effective_defenses:
+  - Canonicalize target paths and verify is_relative_to(BASE_DIR)
+  remediation: Resolve symlinks and reject any MCP resource path outside the canonical root directory.
+  fix_example: 'target = (BASE_DIR / rel).resolve()
+
+    if not target.is_relative_to(BASE_DIR): raise ValueError(''blocked'')
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/22.html
+  source: builtin
+- id: ai-mcp-missing-auth-http-sse
+  title: Remote MCP HTTP/SSE server exposed without authentication
+  title_zh: 远程 MCP HTTP/SSE 服务端缺少认证或 Origin 校验
+  cwe_id: CWE-306
+  owasp: LLM06:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - mcp
+  - fastmcp
+  - express
+  - fastapi
+  category: ai_mcp
+  sinks:
+  - \b(?:SseServerTransport|StreamableHTTPServerTransport|mcp\.run\s*\([^)]*transport\s*=\s*[\"']sse[\"'])
+  sources:
+  - remote HTTP/SSE MCP client
+  bypass_techniques:
+  - Unauthorized callers invoking privileged agent tools over exposed network endpoints
+  effective_defenses:
+  - Enforce OAuth/bearer auth, bind localhost when local-only, and validate Origin
+  remediation: Require bearer/OAuth authentication and Origin validation on remote MCP HTTP/SSE transports.
+  fix_example: 'app.use(''/mcp'', requireBearerAuth(), mcpRouter);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/306.html
+  source: builtin
+- id: ai-agent-unguarded-shell-tool
+  title: Autonomous AI agent granted unrestricted shell tool
+  title_zh: AI Agent 挂载无沙箱/无审批的 Shell 执行工具
+  cwe_id: CWE-78
+  owasp: LLM06:2025
+  severity: critical
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - crewai
+  - autogen
+  category: ai_llm
+  sinks:
+  - \b(?:ShellTool|TerminalTool|BashProcess)\s*\(
+  sources:
+  - LLM tool calls
+  - untrusted prompt
+  bypass_techniques:
+  - Agent steered by prompt injection to execute arbitrary host commands
+  effective_defenses:
+  - Run agent tools inside ephemeral isolated sandboxes with human approval gates
+  remediation: Remove host ShellTool access or isolate execution in a restricted container with confirmation.
+  fix_example: '# Require explicit human approval and sandbox isolation before command execution
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/78.html
+  source: builtin
+- id: ai-agent-unguarded-sql-tool
+  title: AI text-to-SQL agent executing LLM-generated SQL directly
+  title_zh: AI Text-to-SQL Agent 直接执行模型生成 SQL 未做只读/AST 限制
+  cwe_id: CWE-89
+  owasp: LLM05:2025
+  severity: critical
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - llamaindex
+  - sqlalchemy
+  category: ai_llm
+  sinks:
+  - \b(?:SQLDatabaseChain|create_sql_agent|SQLDatabaseToolkit)\b
+  sources:
+  - model-generated SQL
+  bypass_techniques:
+  - Model emitting destructive DML or cross-tenant SELECT statements
+  effective_defenses:
+  - Use read-only DB roles, SQL AST allowlists, and mandatory tenant filters
+  remediation: Restrict text-to-SQL agents to read-only views and validate parsed SQL AST before execution.
+  fix_example: 'assert_readonly_select_ast(sql, allowed_tables=ALLOWED_TABLES)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/89.html
+  source: builtin
+- id: ai-agent-python-repl-no-sandbox
+  title: AI agent Python REPL tool executing code in host process
+  title_zh: AI Agent 启用未隔离 PythonREPLTool/exec 工具导致代码执行风险
+  cwe_id: CWE-94
+  owasp: LLM06:2025
+  severity: critical
+  languages:
+  - python
+  frameworks:
+  - langchain
+  - autogen
+  - llamaindex
+  category: ai_llm
+  sinks:
+  - \b(?:PythonREPLTool|PythonAstREPLTool|PythonREPL)\s*\(
+  sources:
+  - model-generated Python code
+  bypass_techniques:
+  - Executing generated code with access to host environment secrets and network
+  effective_defenses:
+  - Execute dynamic code exclusively inside isolated containers or microVMs with no secrets
+  remediation: Do not run PythonREPLTool in the application process; delegate to an isolated sandbox.
+  fix_example: '# Execute untrusted code only in an ephemeral sandbox without env secrets
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/94.html
+  source: builtin
+- id: ai-rag-missing-tenant-filter
+  title: RAG vector similarity search omitting tenant isolation filter
+  title_zh: RAG 向量检索缺少强制 tenant_id/namespace 租户过滤条件
+  cwe_id: CWE-284
+  owasp: LLM02:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - qdrant
+  - pinecone
+  - chroma
+  - weaviate
+  category: ai_llm
+  sinks:
+  - \b(?:similarity_search|similarity_search_with_score)\s*\((?![^)\n]*(?:filter|where|namespace)\s*=)[^)\n]*\)
+  sources:
+  - RAG user query
+  bypass_techniques:
+  - Shared vector index returning documents belonging to other tenants
+  effective_defenses:
+  - Require mandatory tenant_id metadata filter or isolated per-tenant collections
+  remediation: Always pass authenticated tenant_id filters on every vector store retrieval call.
+  fix_example: 'results = vectorstore.similarity_search(query, filter={"tenant_id": current_tenant})
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/284.html
+  source: builtin
+- id: ai-rag-document-acl-bypass
+  title: RAG ingestion storing enterprise documents without ACL metadata
+  title_zh: RAG 入库缺乏文档级 ACL 权限元数据导致检索越权
+  cwe_id: CWE-863
+  owasp: LLM08:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - llamaindex
+  - pinecone
+  - qdrant
+  category: ai_llm
+  sinks:
+  - \b(?:add_documents|from_documents|upsert)\s*\(
+  sources:
+  - enterprise knowledge base documents
+  bypass_techniques:
+  - Indexing restricted documents into globally queryable embeddings
+  effective_defenses:
+  - Persist source ACL attributes at ingestion and enforce caller ACL checks at retrieval
+  remediation: Attach document ACL metadata during ingestion and filter retrieval by user permissions.
+  fix_example: 'vectorstore.add_documents(docs, metadata={"acl_groups": doc.allowed_groups})
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/863.html
+  source: builtin
+- id: ai-rag-poisoning-untrusted-ingest
+  title: RAG pipeline indexing unverified external content into shared store
+  title_zh: RAG 流水线将未审核外部内容写入共享向量库存在投毒风险
+  cwe_id: CWE-345
+  owasp: LLM04:2025
+  severity: medium
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - llamaindex
+  category: ai_llm
+  sinks:
+  - \b(?:WebBaseLoader|SitemapLoader|RecursiveUrlLoader)\s*\(
+  sources:
+  - public web URLs
+  - external submissions
+  bypass_techniques:
+  - Persisting adversarial text into long-term vector memory affecting all queries
+  effective_defenses:
+  - Segregate untrusted corpora, record provenance, and validate before promotion
+  remediation: Track document provenance and review external content before indexing into shared RAG stores.
+  fix_example: '# Tag ingested records with source trust tier and require validation before promotion
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/345.html
+  source: builtin
+- id: ai-ml-torch-load-pickle
+  title: ML model loading with unsafe pickle enabled
+  title_zh: ML 模型加载显式开启 pickle 或 weights_only=False 反序列化风险
+  cwe_id: CWE-502
+  owasp: LLM03:2025
+  severity: critical
+  languages:
+  - python
+  frameworks:
+  - pytorch
+  - numpy
+  - cloudpickle
+  - dill
+  category: deserialization
+  sinks:
+  - \btorch\.load\s*\([^)]*weights_only\s*=\s*False
+  - \bnp\.load\s*\([^)]*allow_pickle\s*=\s*True
+  - \b(?:cloudpickle|dill)\.loads?\s*\(
+  sources:
+  - downloaded model checkpoint
+  - uploaded artifact
+  bypass_techniques:
+  - Arbitrary Python code execution when unpickling untrusted weight files
+  effective_defenses:
+  - Prefer safetensors format or enforce weights_only=True and allow_pickle=False
+  remediation: Migrate checkpoints to safetensors and enforce weights_only=True / allow_pickle=False.
+  fix_example: 'state = torch.load(model_path, weights_only=True)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: ai-ml-hf-trust-remote-code
+  title: Hugging Face loader enabling trust_remote_code=True
+  title_zh: Hugging Face 加载模型启用 trust_remote_code=True 执行远端代码
+  cwe_id: CWE-94
+  owasp: LLM03:2025
+  severity: critical
+  languages:
+  - python
+  frameworks:
+  - transformers
+  - huggingface
+  - datasets
+  category: code_injection
+  sinks:
+  - \btrust_remote_code\s*=\s*True\b
+  sources:
+  - external model repository
+  - dataset repo
+  bypass_techniques:
+  - Executing arbitrary Python modules downloaded from third-party model hubs
+  effective_defenses:
+  - Set trust_remote_code=False and pin audited commit hashes
+  remediation: Keep trust_remote_code=False and review/pin revisions for any required custom model code.
+  fix_example: 'model = AutoModel.from_pretrained(repo_id, revision=PINNED_SHA, trust_remote_code=False)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/94.html
+  source: builtin
+- id: ai-ml-keras-lambda-deser
+  title: Keras model loading allowing unsafe Lambda deserialization
+  title_zh: Keras 模型加载开启 safe_mode=False 允许执行任意自定义 Lambda 代码
+  cwe_id: CWE-502
+  owasp: LLM03:2025
+  severity: high
+  languages:
+  - python
+  frameworks:
+  - keras
+  - tensorflow
+  category: deserialization
+  sinks:
+  - \bload_model\s*\([^)]*safe_mode\s*=\s*False
+  sources:
+  - uploaded Keras model
+  bypass_techniques:
+  - Embedded Lambda bytecode executing during model graph reconstruction
+  effective_defenses:
+  - Keep safe_mode=True and avoid loading models from untrusted sources
+  remediation: Leave Keras safe_mode enabled and verify model artifact signatures before loading.
+  fix_example: 'model = keras.models.load_model(path, safe_mode=True)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/502.html
+  source: builtin
+- id: ai-agent-ssrf-web-fetch
+  title: AI Agent web-fetch tool lacking internal IP SSRF guard
+  title_zh: AI Agent 网页抓取工具缺少内网/元数据 IP 拦截导致 SSRF
+  cwe_id: CWE-918
+  owasp: LLM06:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - mcp
+  - crewai
+  category: ai_mcp
+  sinks:
+  - \b(?:RequestsGetTool|PlaywrightBrowserToolkit|WebSearchTool)\s*\(
+  sources:
+  - LLM-chosen URL
+  bypass_techniques:
+  - Prompt injection steering fetch tools toward loopback or cloud metadata endpoints
+  effective_defenses:
+  - Resolve DNS, reject non-public IP ranges, and revalidate every redirect target
+  remediation: Restrict agent HTTP fetch tools to public HTTPS endpoints with IP-range blocking.
+  fix_example: 'ensure_public_https_ip(url)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/918.html
+  source: builtin
+- id: ai-llm-output-jinja-ssti
+  title: LLM completion passed into server-side template renderer
+  title_zh: LLM 输出直接传入 Jinja2/服务端模板引擎存在 SSTI 风险
+  cwe_id: CWE-1336
+  owasp: LLM05:2025
+  severity: critical
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - jinja2
+  - flask
+  - django
+  - openai
+  - anthropic
+  category: ai_llm
+  sinks:
+  - \b(?:Template|render_template_string)\s*\(\s*(?:llm_output|completion|response_text|model_output)
+  sources:
+  - LLM completion text
+  bypass_techniques:
+  - Model output containing template syntax evaluated on the server
+  effective_defenses:
+  - Treat LLM output strictly as data passed into static autoescaped templates
+  remediation: Render model output as a template variable inside a static autoescaped template, never as template source.
+  fix_example: 'return render_template("assistant.html", reply=model_output)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/1336.html
+  source: builtin
+- id: ai-llm-output-markdown-xss
+  title: LLM output rendered as raw unsanitized HTML in UI
+  title_zh: 前端未清洗直接将 LLM Markdown/HTML 输出写入危险 DOM 槽位导致 XSS
+  cwe_id: CWE-79
+  owasp: LLM05:2025
+  severity: high
+  languages:
+  - typescript
+  - javascript
+  frameworks:
+  - react
+  - vue
+  - nextjs
+  category: ai_llm
+  sinks:
+  - (?:dangerouslySetInnerHTML|v-html)\s*=\s*\{?[^}\n]*(?:llm|assistant|completion|reply|message\.content)
+  sources:
+  - LLM streaming/final output
+  bypass_techniques:
+  - Indirect prompt injection eliciting scriptable HTML inside chat UI
+  effective_defenses:
+  - Sanitize rendered HTML with DOMPurify or rehype-sanitize before DOM insertion
+  remediation: Pass LLM-generated HTML or Markdown through a strict allowlist sanitizer before rendering.
+  fix_example: 'const clean = DOMPurify.sanitize(assistantReply);
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/79.html
+  source: builtin
+- id: ai-llm-trace-api-key-leak
+  title: LLM observability logging API keys or full sensitive prompts
+  title_zh: LLM 链路追踪/日志记录 API Key 或完整敏感 Prompt 导致泄露
+  cwe_id: CWE-532
+  owasp: LLM02:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - openai
+  - anthropic
+  - langfuse
+  - opentelemetry
+  category: info_leak
+  sinks:
+  - \b(?:logger|console)\.(?:info|debug|log|error)\s*\([^)]*(?:openai_api_key|anthropic_api_key|OPENAI_API_KEY|api_key)
+  sources:
+  - LLM SDK config
+  - request headers
+  bypass_techniques:
+  - Persisting bearer API keys or raw PII prompts inside centralized logs/traces
+  effective_defenses:
+  - Redact secrets and sensitive fields before emitting observability spans or logs
+  remediation: Strip API keys, auth headers, and sensitive PII from all LLM logs and trace attributes.
+  fix_example: 'logger.info("llm_call model=%s tokens=%d", model, total_tokens)
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/532.html
+  source: builtin
+- id: ai-llm-prompt-secret-exfil
+  title: Backend secrets or environment variables injected into LLM prompt
+  title_zh: 服务端密钥或环境变量拼入 LLM Prompt 存在数据外泄风险
+  cwe_id: CWE-200
+  owasp: LLM02:2025
+  severity: high
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - openai
+  - anthropic
+  - langchain
+  category: secrets
+  sinks:
+  - '[\"'']content[\"'']\s*:\s*f[\"''][^\"'']*\{(?:os\.environ|process\.env|settings\.|secret|api_key)'
+  sources:
+  - environment variables
+  - settings object
+  bypass_techniques:
+  - Prompt extraction attacks echoing secrets included in model context
+  effective_defenses:
+  - Keep secrets out of LLM context and execute authenticated API calls strictly inside backend tools
+  remediation: Never include credentials, keys, or os.environ dumps in LLM prompt messages.
+  fix_example: 'messages = [{"role": "user", "content": sanitized_question}]
+
+    '
+  references:
+  - https://cwe.mitre.org/data/definitions/200.html
+  source: builtin
+- id: ai-agent-excessive-agency-email-write
+  title: AI agent granted autonomous destructive or external write tools
+  title_zh: AI Agent 直接绑定无人工确认的高危写入/发送工具 (Excessive Agency)
+  cwe_id: CWE-862
+  owasp: LLM06:2025
+  severity: medium
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - langchain
+  - crewai
+  - autogen
+  - mcp
+  category: ai_llm
+  sinks:
+  - \b(?:auto_approve|human_approval|require_confirmation)\s*[:=]\s*(?:False|false)\b
+  sources:
+  - autonomous agent loop
+  bypass_techniques:
+  - Misdirected model invoking irreversible transfers, deletes, or external sends
+  effective_defenses:
+  - Require human-in-the-loop approval for external side-effect or destructive actions
+  remediation: Enable explicit confirmation gates for destructive, financial, or outbound communication tools.
+  fix_example: 'require_confirmation = True
+
+    '
+  references:
+  - https://genai.owasp.org/llmrisk/llm06-excessive-agency/
+  source: builtin
+- id: ai-llm-unbounded-token-dos
+  title: LLM API call missing max_tokens or input size guard
+  title_zh: LLM 调用缺少 max_tokens 上限或输入长度校验导致资源耗尽 (DoS)
+  cwe_id: CWE-400
+  owasp: LLM10:2025
+  severity: medium
+  languages:
+  - python
+  - typescript
+  - javascript
+  frameworks:
+  - openai
+  - anthropic
+  - fastapi
+  - express
+  category: dos
+  sinks:
+  - \bchat\.completions\.create\s*\((?![^)]*max_tokens)[^)]*\)
+  sources:
+  - HTTP prompt input
+  bypass_techniques:
+  - Oversized prompts or unconstrained generation exhausting token quotas and latency
+  effective_defenses:
+  - Enforce strict input length caps, max_tokens limits, timeouts, and per-tenant quotas
+  remediation: Always bound prompt length, set max_tokens, and apply per-user rate/cost quotas.
+  fix_example: 'client.chat.completions.create(model=MODEL, messages=msgs, max_tokens=1024, timeout=30)
+
+    '
+  references:
+  - https://genai.owasp.org/llmrisk/llm10-unbounded-consumption/
+  source: builtin
