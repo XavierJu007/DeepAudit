@@ -1,74 +1,26 @@
-import { useEffect, useRef, useState } from "react";
+import { Lock, Shield, ShieldCheck, ShieldOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Eye,
-  Lock,
-  Shield,
-  ShieldCheck,
-  ShieldOff,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
-import { api } from "@/shared/api/database";
 import type {
   MaskingCategories,
   MaskingConfig,
   MaskingEnforcement,
-  MaskingPreviewResponse,
 } from "@/shared/api/llmConfig";
+import {
+  PII_CATEGORIES,
+  resolveMaskingPolicy,
+  SECRET_CATEGORIES,
+} from "./llm-masking/helpers";
+import { MaskingListsSection } from "./llm-masking/MaskingListsSection";
+import { MaskingPreviewSection } from "./llm-masking/MaskingPreviewSection";
 
 export interface LLMMaskingPanelProps {
   value: MaskingConfig;
   onChange: (next: MaskingConfig) => void;
   enforcement?: MaskingEnforcement;
   disabled?: boolean;
-}
-
-const DEFAULT_PREVIEW_SAMPLE = [
-  "OPENAI_API_KEY=sk-proj-DemoFakeKey1234567890abcdef",
-  "contact: alice@acme-internal.org",
-  "mobile: 13829475610",
-  "note: Basic authentication is enabled for the internal health endpoint.",
-].join("\n");
-
-const SECRET_CATEGORIES: ReadonlyArray<{ key: keyof MaskingCategories; labelKey: string }> = [
-  { key: "credentials", labelKey: "system:maskingCatCredentials" },
-  { key: "privateKeys", labelKey: "system:maskingCatPrivateKeys" },
-  { key: "authorization", labelKey: "system:maskingCatAuthorization" },
-  { key: "webhooks", labelKey: "system:maskingCatWebhooks" },
-];
-
-const PII_CATEGORIES: ReadonlyArray<{ key: keyof MaskingCategories; labelKey: string }> = [
-  { key: "email", labelKey: "system:maskingCatEmail" },
-  { key: "phone", labelKey: "system:maskingCatPhone" },
-  { key: "idCard", labelKey: "system:maskingCatIdCard" },
-  { key: "bankCard", labelKey: "system:maskingCatBankCard" },
-  { key: "privateIp", labelKey: "system:maskingCatPrivateIp" },
-];
-
-function parseEntryList(draft: string): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const part of draft.split(/[\n,]+/)) {
-    const trimmed = part.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    result.push(trimmed);
-  }
-  return result;
-}
-
-function arraysEqual(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((item, idx) => item === b[idx]);
-}
-
-function formatElapsedMs(ms: number): string {
-  return Number.isInteger(ms) ? String(ms) : ms.toFixed(1);
 }
 
 export function LLMMaskingPanel({
@@ -78,49 +30,21 @@ export function LLMMaskingPanel({
   disabled = false,
 }: LLMMaskingPanelProps) {
   const { t: translate } = useTranslation();
-
-  const [wordsDraft, setWordsDraft] = useState(() => value.words.join(", "));
-  const [allowDraft, setAllowDraft] = useState(() => value.allow.join(", "));
-  const lastEmittedWords = useRef<string[]>(value.words);
-  const lastEmittedAllow = useRef<string[]>(value.allow);
-
-  const [sampleText, setSampleText] = useState(DEFAULT_PREVIEW_SAMPLE);
-  const [previewing, setPreviewing] = useState(false);
-  const [previewResult, setPreviewResult] = useState<MaskingPreviewResponse | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!arraysEqual(value.words, lastEmittedWords.current)) {
-      lastEmittedWords.current = value.words;
-      setWordsDraft(value.words.join(", "));
-    }
-  }, [value.words]);
-
-  useEffect(() => {
-    if (!arraysEqual(value.allow, lastEmittedAllow.current)) {
-      lastEmittedAllow.current = value.allow;
-      setAllowDraft(value.allow.join(", "));
-    }
-  }, [value.allow]);
-
-  const isForced = enforcement?.mode === "force";
-  const isServerDisabled = enforcement?.mode === "disabled";
-  const effectiveEnabled = isForced ? true : isServerDisabled ? false : value.enabled;
-  const effectiveSecrets = isForced ? true : isServerDisabled ? false : value.secrets;
-  const effectivePersonal = isServerDisabled
-    ? false
-    : enforcement?.forcePii
-      ? true
-      : value.personal;
-  const allowLocalBypass = Boolean(enforcement?.allowLocalBypass) && !isForced;
-
-  const controlsDisabled = disabled || isServerDisabled || !effectiveEnabled;
-  const masterDisabled = disabled || Boolean(enforcement?.locked);
-  const secretsDisabled = controlsDisabled || isForced;
-  const secretCategoriesDisabled = secretsDisabled || !effectiveSecrets;
-  const personalDisabled = controlsDisabled || Boolean(enforcement?.forcePii);
-  const piiCategoriesDisabled = controlsDisabled || !effectivePersonal;
-  const skipLocalDisabled = controlsDisabled || !allowLocalBypass;
+  const {
+    isForced,
+    isServerDisabled,
+    effectiveEnabled,
+    effectiveSecrets,
+    effectivePersonal,
+    allowLocalBypass,
+    controlsDisabled,
+    masterDisabled,
+    secretsDisabled,
+    secretCategoriesDisabled,
+    personalDisabled,
+    piiCategoriesDisabled,
+    skipLocalDisabled,
+  } = resolveMaskingPolicy(value, enforcement, disabled);
 
   function patchConfig(patch: Partial<MaskingConfig>) {
     onChange({ ...value, ...patch });
@@ -134,43 +58,6 @@ export function LLMMaskingPanel({
         [key]: checked,
       },
     });
-  }
-
-  function handleWordsChange(draft: string) {
-    setWordsDraft(draft);
-    const parsed = parseEntryList(draft);
-    if (!arraysEqual(parsed, lastEmittedWords.current)) {
-      lastEmittedWords.current = parsed;
-      patchConfig({ words: parsed });
-    }
-  }
-
-  function handleAllowChange(draft: string) {
-    setAllowDraft(draft);
-    const parsed = parseEntryList(draft);
-    if (!arraysEqual(parsed, lastEmittedAllow.current)) {
-      lastEmittedAllow.current = parsed;
-      patchConfig({ allow: parsed });
-    }
-  }
-
-  async function handlePreview() {
-    if (disabled || previewing || !sampleText.trim()) return;
-    setPreviewing(true);
-    setPreviewError(null);
-    try {
-      const result = await api.previewMasking({
-        text: sampleText,
-        maskingConfig: { ...value, enabled: true },
-      });
-      setPreviewResult(result);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : translate("common:unknownError");
-      setPreviewResult(null);
-      setPreviewError(translate("system:maskingPreviewFailed", { message }));
-    } finally {
-      setPreviewing(false);
-    }
   }
 
   const StatusIcon = isForced ? Lock : effectiveEnabled ? ShieldCheck : ShieldOff;
@@ -387,194 +274,18 @@ export function LLMMaskingPanel({
       </div>
 
       {/* Custom Words & Allowlist */}
-      <div className="py-6 grid grid-cols-1 lg:grid-cols-2 gap-8">
-        <div className="space-y-3">
-          <Label htmlFor="masking-words" className="text-xs font-bold uppercase text-muted-foreground">
-            {translate("system:maskingWordsLabel")}
-          </Label>
-          <Textarea
-            id="masking-words"
-            rows={3}
-            value={wordsDraft}
-            disabled={controlsDisabled}
-            placeholder={translate("system:maskingWordsPlaceholder")}
-            onChange={event => handleWordsChange(event.target.value)}
-            className="cyber-input font-mono text-xs"
-          />
-          <p className="text-xs text-muted-foreground">{translate("system:maskingWordsHelp")}</p>
-          <div className="flex flex-wrap gap-6 pt-2">
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="masking-words-any-case"
-                checked={value.wordsAnyCase}
-                disabled={controlsDisabled}
-                onCheckedChange={checked => patchConfig({ wordsAnyCase: checked === true })}
-              />
-              <Label
-                htmlFor="masking-words-any-case"
-                className="text-xs font-normal text-foreground cursor-pointer"
-              >
-                {translate("system:maskingWordsAnyCase")}
-              </Label>
-            </div>
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="masking-words-whole"
-                checked={value.wordsWhole}
-                disabled={controlsDisabled}
-                onCheckedChange={checked => patchConfig({ wordsWhole: checked === true })}
-              />
-              <Label
-                htmlFor="masking-words-whole"
-                className="text-xs font-normal text-foreground cursor-pointer"
-              >
-                {translate("system:maskingWordsWhole")}
-              </Label>
-            </div>
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          <Label htmlFor="masking-allow" className="text-xs font-bold uppercase text-muted-foreground">
-            {translate("system:maskingAllowLabel")}
-          </Label>
-          <Textarea
-            id="masking-allow"
-            rows={3}
-            value={allowDraft}
-            disabled={controlsDisabled}
-            placeholder={translate("system:maskingAllowPlaceholder")}
-            onChange={event => handleAllowChange(event.target.value)}
-            className="cyber-input font-mono text-xs"
-          />
-          <p className="text-xs text-muted-foreground">{translate("system:maskingAllowHelp")}</p>
-          {isForced && (
-            <p role="note" className="text-xs text-warning flex items-start gap-1.5 pt-1">
-              <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-              <span>{translate("system:maskingAllowForcedNote")}</span>
-            </p>
-          )}
-        </div>
-      </div>
+      <MaskingListsSection
+        words={value.words}
+        allow={value.allow}
+        wordsAnyCase={value.wordsAnyCase}
+        wordsWhole={value.wordsWhole}
+        controlsDisabled={controlsDisabled}
+        isForced={isForced}
+        onPatchConfig={patchConfig}
+      />
 
       {/* Live Dry-Run Previewer */}
-      <div className="pt-6 space-y-4">
-        <div className="flex items-start justify-between flex-wrap gap-4">
-          <div className="space-y-1 min-w-0">
-            <h4 className="text-sm font-bold uppercase tracking-wider text-foreground">
-              {translate("system:maskingPreviewTitle")}
-            </h4>
-            <p className="text-xs text-muted-foreground">
-              {translate("system:maskingPreviewDescription")}
-            </p>
-          </div>
-          <Button
-            type="button"
-            onClick={handlePreview}
-            disabled={disabled || previewing || !sampleText.trim()}
-            className="cyber-btn-primary h-9"
-          >
-            {previewing ? (
-              <>
-                <div className="loading-spinner w-4 h-4 mr-2" />
-                {translate("system:maskingPreviewRunning")}
-              </>
-            ) : (
-              <>
-                <Eye className="w-4 h-4 mr-2" />
-                {translate("system:maskingPreviewButton")}
-              </>
-            )}
-          </Button>
-        </div>
-
-        <div className="space-y-2">
-          <Label
-            htmlFor="masking-preview-sample"
-            className="text-xs font-bold uppercase text-muted-foreground"
-          >
-            {translate("system:maskingPreviewSampleLabel")}
-          </Label>
-          <Textarea
-            id="masking-preview-sample"
-            rows={4}
-            value={sampleText}
-            disabled={disabled}
-            onChange={event => setSampleText(event.target.value)}
-            className="cyber-input font-mono text-xs"
-          />
-        </div>
-
-        {previewError && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 border-l-2 border-destructive pl-3 py-1 text-xs text-destructive"
-          >
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-            <span>{previewError}</span>
-          </div>
-        )}
-
-        {previewResult && (
-          <div className="space-y-3 pt-4 border-t border-border/50">
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <Label className="text-xs font-bold uppercase text-muted-foreground">
-                {translate("system:maskingPreviewOutputLabel")}
-              </Label>
-              <div className="flex items-center flex-wrap gap-x-3 gap-y-1">
-                <span
-                  className={`inline-flex items-center gap-1 font-mono text-xs font-medium ${
-                    previewResult.roundtripOk ? "text-success" : "text-warning"
-                  }`}
-                >
-                  {previewResult.roundtripOk ? (
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                  ) : (
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                  )}
-                  {translate(
-                    previewResult.roundtripOk
-                      ? "system:maskingPreviewRoundtripOk"
-                      : "system:maskingPreviewRoundtripWarn"
-                  )}
-                </span>
-                <span className="font-mono text-xs text-muted-foreground">
-                  {translate("system:maskingPreviewHits", { count: previewResult.count })}
-                </span>
-                <span className="font-mono text-xs text-muted-foreground">
-                  {translate("system:maskingPreviewElapsed", {
-                    ms: formatElapsedMs(previewResult.elapsedMs),
-                  })}
-                </span>
-              </div>
-            </div>
-
-            <pre className="rounded-md bg-surface-sunken p-3.5 font-mono text-xs text-foreground whitespace-pre-wrap break-words overflow-x-auto">
-              {previewResult.masked}
-            </pre>
-
-            {previewResult.hits.length > 0 ? (
-              <div className="flex flex-wrap gap-x-4 gap-y-1.5 font-mono text-xs text-foreground">
-                {previewResult.hits.map((hit, index) => (
-                  <span
-                    key={`${hit.kind}-${hit.placeholder}-${index}`}
-                    title={translate("system:maskingPreviewHitTitle", {
-                      by: hit.by,
-                      placeholder: hit.placeholder,
-                    })}
-                  >
-                    {`${hit.kind} · ${hit.head} · ${hit.length}`}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                {translate("system:maskingPreviewNoHits")}
-              </p>
-            )}
-          </div>
-        )}
-      </div>
+      <MaskingPreviewSection value={value} disabled={disabled} />
     </div>
   );
 }
