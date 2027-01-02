@@ -1030,7 +1030,7 @@ _PEM_CHECK_GUARD_RE = re.compile(
 
 _HMAC_VAR_ASSIGN_RE = re.compile(
     r"""
-    \b(?P<name>[A-Za-z_]*hmac[A-Za-z_]*(?:key|secret)|HMAC_(?:SECRET|KEY|SIGNING_KEY)|WEBHOOK_SECRET|SIGNING_SECRET)\b
+    \b(?P<name>[A-Za-z_]{0,24}hmac[A-Za-z_]{0,24}(?:key|secret)|HMAC_(?:SECRET|KEY|SIGNING_KEY)|WEBHOOK_SECRET|SIGNING_SECRET)\b
     \s*(?::=|=)\s*
     (?:
         (?:os\.getenv|os\.environ\.get|getenv|env\.get)\s*\([^,\n]+,\s*(?P<lit1>b?["'][^"'\n]+["'])
@@ -1054,8 +1054,8 @@ _C_OVERFLOW_GUARD_RE = re.compile(
 )
 
 _C_ALLOC_ASSIGN_RE = re.compile(
-    r"(?:^|[;\n])\s*(?:(?:const|static)\s+)?(?:(?:size_t|ssize_t|uint\w*|int|unsigned|long|auto)\s+)?"
-    r"(?P<var>[A-Za-z_]\w*)\s*=\s*(?P<rhs>[^;\n]+);"
+    r"(?:^|[;\n])[ \t]*(?:(?:const|static)[ \t]+)?(?:(?:size_t|ssize_t|uint\w*|int|unsigned|long|auto)[ \t]+)?"
+    r"(?P<var>[A-Za-z_]\w*)[ \t]*=[ \t]*(?P<rhs>[^\s;\n][^;\n]*);"
 )
 
 _C_FREE_STMT_RE = re.compile(
@@ -1180,7 +1180,7 @@ def _resolve_int_const(expr: str, pre_ctx: str) -> int | None:
 
 def _strip_kw_label(expr: str) -> str:
     s = expr.strip()
-    m = re.match(r"^[A-Za-z_]\w*\s*=\s*([\s\S]+)$", s)
+    m = re.match(r"^[A-Za-z_]\w*\s*=\s*([^\s][\s\S]*)$", s)
     return m.group(1).strip() if m else s
 
 
@@ -1214,8 +1214,8 @@ def _is_static_or_zero_bytes(expr: str, pre_ctx: str, lang: str) -> bool:
     if csprng_fill:
         return False
     assign_rx = re.compile(
-        rf"(?:^|[;\n])\s*(?:(?:const|let|var|final|val|static|byte\s*\[\]|uint8_t\s+\*?)\s+)?"
-        rf"{esc}\s*(?::=|=)(?!=)\s*([^\n;]+)"
+        rf"(?:^|[;\n])[ \t]*(?:(?:const|let|var|final|val|static|byte[ \t]*\[\]|uint8_t[ \t]+\*?)[ \t]+)?"
+        rf"{esc}[ \t]*(?::=|=)(?!=)[ \t]*([^\s\n;][^\n;]*)"
     )
     last_rhs: str | None = None
     for m in assign_rx.finditer(pre_ctx):
@@ -1536,7 +1536,7 @@ def _scan_static_iv_nonce(
 
     if _CIPHER_CTX_RE.search(clean):
         for m in re.finditer(
-            r"(?:^|[;\n])\s*(?:(?:const|let|var|final|val)\s+)?(?P<name>(?:aes_)?(?:iv|nonce))\s*(?::=|=)(?!=)\s*(?P<rhs>[^\n;]+)",
+            r"(?:^|[;\n])[ \t]*(?:(?:const|let|var|final|val)[ \t]+)?(?P<name>(?:aes_)?(?:iv|nonce))[ \t]*(?::=|=)(?!=)[ \t]*(?P<rhs>[^\s\n;][^\n;]*)",
             clean,
         ):
             name = m.group("name")

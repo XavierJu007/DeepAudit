@@ -831,6 +831,30 @@ def test_v34_64kb_redos_linear_time_and_scanner_integration(tmp_path: Path) -> N
         assert res == []
         assert elapsed_ms < 50.0, f"{tag} took {elapsed_ms:.1f}ms (> 50ms)"
 
+    # Direct 64KB regex ReDoS checks (including verifier-reported adversarial probes).
+    direct_regex_probes = [
+        ("hmac_cat", memory_and_crypto._HMAC_VAR_ASSIGN_RE, ("hmac_secret" * 5960) + " = "),
+        (
+            "hmac_ws",
+            memory_and_crypto._HMAC_VAR_ASSIGN_RE,
+            'HMAC_SECRET = os.getenv("X", ' + (" " * 65520),
+        ),
+        ("alloc_eq_ws", memory_and_crypto._C_ALLOC_ASSIGN_RE, "x = " + (" " * 65540)),
+        ("alloc_semi_ws", memory_and_crypto._C_ALLOC_ASSIGN_RE, "; " + (" " * 65540)),
+        ("func_boundary_ws", memory_and_crypto._C_FUNC_BOUNDARY_RE, "from " + (" " * 65540) + ";"),
+        (
+            "static_bytes_brace_ws",
+            memory_and_crypto._STATIC_BYTES_EXPR_RE,
+            "{" + (" " * 65540) + "!",
+        ),
+    ]
+    for probe_name, rx, text in direct_regex_probes:
+        assert len(text.encode("utf-8")) >= 64 * 1024, probe_name
+        t0 = time.perf_counter()
+        assert rx.search(text) is None
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"{probe_name} took {elapsed_ms:.1f}ms (> 50ms)"
+
     # End-to-end OfflineVulnDbStore scanner integration check for non-C languages.
     proj = tmp_path / "repo"
     proj.mkdir()
