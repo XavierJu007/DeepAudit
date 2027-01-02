@@ -32,12 +32,16 @@ CONFLICT = -32009
 
 _HOST_PATH_PLACEHOLDER = "[HOST_PATH]"
 _OPAQUE_BINARY_KEYS = frozenset({"content_base64", "base64_preview"})
+_PATH_BOUNDARY_LOOKBEHIND = r"(?<![A-Za-z0-9._/<:-])"
 _SOCKET_URI_RE = re.compile(r"(?:unix|npipe|http\+docker)://[^\s'\"(),]+", re.I)
-_UNIX_HOST_PATH_RE = re.compile(r"(?:/Users|/home)/[^/\s'\"(),;:\]}>]+(?:/[^\s'\"(),;:\]}>]*)?")
-_ROOT_HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9._/<:-])/root/(?:\.[^/\s'\"(),;:\]}>]+|(?:workspace|tmp)(?=$|/|\s|['\"(),;:\]}>]))(?:/[^\s'\"(),;:\]}>]*)?"
+_UNIX_HOST_PATH_RE = re.compile(
+    _PATH_BOUNDARY_LOOKBEHIND + r"(?:/Users|/home)/[^/\s'\"(),;:\]}>]+(?:/[^\s'\"(),;:\]}>]*)?"
 )
-_RUN_USER_PATH_RE = re.compile(r"/run/user/\d+(?:/[^\s'\"(),;:\]}>]*)?")
+_ROOT_HOST_PATH_RE = re.compile(
+    _PATH_BOUNDARY_LOOKBEHIND
+    + r"/root/(?:\.[^/\s'\"(),;:\]}>]+|(?:workspace|tmp)(?=$|/|\s|['\"(),;:\]}>]))(?:/[^\s'\"(),;:\]}>]*)?"
+)
+_RUN_USER_PATH_RE = re.compile(_PATH_BOUNDARY_LOOKBEHIND + r"/run/user/\d+(?:/[^\s'\"(),;:\]}>]*)?")
 _WIN_HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\+[^\s'\"(),;\]}>]+")
 
 
@@ -53,7 +57,7 @@ class _OpaqueBinaryValue:
 @lru_cache(maxsize=8)
 def _home_path_re(home_str: str) -> re.Pattern[str]:
     return re.compile(
-        rf"(?<![A-Za-z0-9._/<:-]){re.escape(home_str)}(?:[/\\][^\s'\"(),;:\]}}>]*)?"
+        rf"{_PATH_BOUNDARY_LOOKBEHIND}{re.escape(home_str)}(?:[/\\][^\s'\"(),;:\]}}>]*)?"
     )
 
 

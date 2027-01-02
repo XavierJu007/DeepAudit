@@ -118,6 +118,8 @@ _C_PREPROC_SUFFIXES = frozenset({".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
 _SQL_LUA_SUFFIXES = frozenset({".sql", ".lua"})
 _MARKUP_SUFFIXES = frozenset({".html", ".htm", ".xml", ".xhtml", ".svg", ".vue", ".svelte", ".md"})
+_JS_TS_SUFFIXES = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+_GO_SUFFIXES = frozenset({".go"})
 
 
 def generate_fence_nonce() -> str:
@@ -398,6 +400,8 @@ def _opens_unclosed_block_comment(
     *,
     is_python: bool,
     is_sql_lua: bool,
+    allow_backticks: bool = False,
+    backtick_escapes: bool = True,
 ) -> bool:
     """Return True if ``text`` opens a ``/*`` comment outside strings/line-comments left unclosed."""
     if is_python or "/*" not in text:
@@ -408,7 +412,7 @@ def _opens_unclosed_block_comment(
     while i < n:
         ch = text[i]
         if quote is not None:
-            if ch == "\\":
+            if ch == "\\" and (quote != "`" or backtick_escapes):
                 i += 2
                 continue
             if ch == quote:
@@ -423,10 +427,56 @@ def _opens_unclosed_block_comment(
                 return True
             i = close_idx + 2
             continue
-        if ch in ("'", '"'):
+        if ch in ("'", '"') or (allow_backticks and ch == "`"):
             quote = ch
         i += 1
     return False
+
+
+def _find_unescaped_delim(text: str, delim: str, start: int = 0) -> int:
+    """Return the first unescaped index of ``delim`` in ``text`` at or after ``start``, or -1."""
+    i = start
+    n = len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text.startswith(delim, i):
+            return i
+        i += 1
+    return -1
+
+
+def _advance_python_triple_string(text: str, active_delim: str | None) -> str | None:
+    """Track unclosed non-docstring triple-quoted string state across a Python line."""
+    quote: str | None = active_delim
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if len(quote) == 3:
+                if text.startswith(quote, i):
+                    quote = None
+                    i += 3
+                    continue
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            i += 3
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        i += 1
+    return quote if quote in ('"""', "'''") else None
 
 
 def _opens_unclosed_html_comment(text: str) -> bool:
@@ -445,14 +495,19 @@ def _opens_unclosed_html_comment(text: str) -> bool:
 def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool]:
     """Return a list of booleans where True means line i is blank or pure comment/docstring."""
     is_python = suffix in _PYTHON_SUFFIXES
+    is_python_like = is_python or suffix == ""
     is_c_preproc = suffix in _C_PREPROC_SUFFIXES
     is_sql_lua = suffix in _SQL_LUA_SUFFIXES
     is_markup = suffix in _MARKUP_SUFFIXES
+    is_js_ts = suffix in _JS_TS_SUFFIXES
+    allow_backticks = is_js_ts or suffix in _GO_SUFFIXES
+    backtick_escapes = is_js_ts
 
     flags: list[bool] = []
     in_block_comment = False  # /* ... */
     in_html_comment = False  # <!-- ... -->
     py_docstring_delim: str | None = None  # '"""' or "'''"
+    py_string_delim: str | None = None  # non-docstring '"""' or "'''" literal
 
     for raw in lines:
         s = raw.strip()
@@ -462,13 +517,22 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
 
         # Continuation of active Python standalone docstring block.
         if py_docstring_delim is not None:
-            close_idx = s.find(py_docstring_delim)
+            close_idx = _find_unescaped_delim(s, py_docstring_delim)
             if close_idx == -1:
                 flags.append(True)
             else:
                 after = s[close_idx + 3 :]
                 py_docstring_delim = None
-                flags.append(_remainder_is_comment_or_blank(after, suffix))
+                rem_ok = _remainder_is_comment_or_blank(after, suffix)
+                if not rem_ok and is_python_like:
+                    py_string_delim = _advance_python_triple_string(after, None)
+                flags.append(rem_ok)
+            continue
+
+        # Continuation of active non-docstring Python triple-quoted string literal.
+        if py_string_delim is not None:
+            py_string_delim = _advance_python_triple_string(s, py_string_delim)
+            flags.append(False)
             continue
 
         # Continuation of active /* ... */ block comment.
@@ -479,7 +543,11 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
             else:
                 after = s[close_idx + 2 :]
                 in_block_comment = _opens_unclosed_block_comment(
-                    after, is_python=is_python, is_sql_lua=is_sql_lua
+                    after,
+                    is_python=is_python,
+                    is_sql_lua=is_sql_lua,
+                    allow_backticks=allow_backticks,
+                    backtick_escapes=backtick_escapes,
                 )
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
@@ -515,14 +583,22 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
             else:
                 after = s[close_idx + 2 :]
                 in_block_comment = _opens_unclosed_block_comment(
-                    after, is_python=is_python, is_sql_lua=is_sql_lua
+                    after,
+                    is_python=is_python,
+                    is_sql_lua=is_sql_lua,
+                    allow_backticks=allow_backticks,
+                    backtick_escapes=backtick_escapes,
                 )
                 flags.append(_remainder_is_comment_or_blank(after, suffix))
             continue
         if s == "*" or s.startswith(("* ", "*\t", "*/")):
             if s.startswith("*/"):
                 in_block_comment = _opens_unclosed_block_comment(
-                    s[2:], is_python=is_python, is_sql_lua=is_sql_lua
+                    s[2:],
+                    is_python=is_python,
+                    is_sql_lua=is_sql_lua,
+                    allow_backticks=allow_backticks,
+                    backtick_escapes=backtick_escapes,
                 )
             flags.append(True)
             continue
@@ -546,19 +622,30 @@ def _classify_comment_or_blank_lines(lines: list[str], suffix: str) -> list[bool
 
         # Standalone Python triple-quoted docstring (not an assignment/return expression).
         py_open_match = re.match(r"^(?:[rRuUfFbB]{0,2})(\"\"\"|''')", s)
-        if py_open_match and (is_python or suffix == ""):
+        if py_open_match and is_python_like:
             delim = py_open_match.group(1)
             body_start = py_open_match.end()
-            close_idx = s.find(delim, body_start)
+            close_idx = _find_unescaped_delim(s, delim, body_start)
             if close_idx == -1:
                 py_docstring_delim = delim
                 flags.append(True)
             else:
                 after = s[close_idx + 3 :]
-                flags.append(_remainder_is_comment_or_blank(after, suffix))
+                rem_ok = _remainder_is_comment_or_blank(after, suffix)
+                if not rem_ok:
+                    py_string_delim = _advance_python_triple_string(after, None)
+                flags.append(rem_ok)
             continue
 
-        if _opens_unclosed_block_comment(s, is_python=is_python, is_sql_lua=is_sql_lua):
+        if is_python_like:
+            py_string_delim = _advance_python_triple_string(s, None)
+        if _opens_unclosed_block_comment(
+            s,
+            is_python=is_python,
+            is_sql_lua=is_sql_lua,
+            allow_backticks=allow_backticks,
+            backtick_escapes=backtick_escapes,
+        ):
             in_block_comment = True
         elif is_markup and _opens_unclosed_html_comment(s):
             in_html_comment = True
