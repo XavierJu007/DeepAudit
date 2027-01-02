@@ -1,0 +1,26 @@
+name: Pull Request Review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+
+permissions: write-all
+
+jobs:
+  analyze-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout untrusted PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Run vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+
+      - name: Post PR title summary
+        run: |
+          echo "Inspecting PR: ${{ github.event.pull_request.title }}"
+          ./scripts/summarize-diff.sh

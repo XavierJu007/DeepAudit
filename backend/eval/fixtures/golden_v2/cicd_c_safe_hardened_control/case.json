@@ -1,0 +1,14 @@
+{
+  "case_id": "cicd_c_safe_hardened_control",
+  "kind": "negative_control",
+  "language": "iac",
+  "framework": "github-actions-kubernetes-terraform-c",
+  "category": "hardened_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": ".github/workflows/ci.yml:on.pull_request",
+  "sink_hint": "native/safe_copy.c:copy_bounded_frame",
+  "description": "Negative control combining SHA-pinned GitHub Actions with env: mediation and contents: read, hardened least-privilege Kubernetes manifest, scoped Terraform ingress and encrypted RDS, and bounds-checked C memcpy."
+}

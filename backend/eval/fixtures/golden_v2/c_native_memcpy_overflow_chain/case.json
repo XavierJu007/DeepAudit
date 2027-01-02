@@ -1,0 +1,14 @@
+{
+  "case_id": "c_native_memcpy_overflow_chain",
+  "kind": "true_positive",
+  "language": "c",
+  "framework": "c-native",
+  "category": "buffer_overflow",
+  "expected_cwes": ["CWE-120", "CWE-787"],
+  "expected_rule_prefixes": ["v34-mem-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "native/packet_handler.c:handle_ingress_packet",
+  "sink_hint": "native/buffer_copy.c:copy_frame_payload",
+  "description": "Three-file C packet processing chain from handle_ingress_packet through decode_frame_body into copy_frame_payload, performing an unchecked memcpy into a fixed 128-byte stack buffer."
+}

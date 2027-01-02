@@ -1,0 +1,14 @@
+{
+  "case_id": "cicd_gha_k8s_tf_supply_chain",
+  "kind": "true_positive",
+  "language": "iac",
+  "framework": "github-actions-kubernetes-terraform",
+  "category": "cicd_supply_chain",
+  "expected_cwes": ["CWE-78", "CWE-250", "CWE-284"],
+  "expected_rule_prefixes": ["iac-", "v34-cicd-"],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": ".github/workflows/pr-review.yml:on.pull_request_target",
+  "sink_hint": ".github/workflows/pr-review.yml:run | k8s/deployment.yaml:privileged | k8s/rbac.yaml:rules | infra/network.tf:ingress",
+  "description": "Combined CI/CD and IaC supply-chain fixture with pull_request_target script injection, unpinned actions, privileged Kubernetes workload, wildcard RBAC ClusterRole, and Terraform SSH ingress open to 0.0.0.0/0."
+}
