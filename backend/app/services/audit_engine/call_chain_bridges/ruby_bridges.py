@@ -11,10 +11,12 @@ if TYPE_CHECKING:
     from typing import Protocol
 
     class _RubyBridgeGraph(Protocol):
-        symbols: Mapping[str, Any]
-        by_file: Mapping[str, Sequence[str]]
-        methods_by_class: Mapping[str, Mapping[str, Sequence[str]]]
-
+        @property
+        def symbols(self) -> Mapping[str, Any]: ...
+        @property
+        def by_file(self) -> Mapping[str, Sequence[str]]: ...
+        @property
+        def methods_by_class(self) -> Mapping[str, Mapping[str, Sequence[str]]]: ...
         def _find_preferred_symbol(self, from_file: str, name: str) -> str | None: ...
         def _enclosing_symbol(self, file_path: str, line: int) -> Any: ...
 
@@ -30,7 +32,9 @@ _VERBS = frozenset("get post put patch delete match root".split())
 _SCOPES = frozenset("namespace scope controller member collection".split())
 
 # Quantifier-free O(N) lexer; all regexes are anchored or lookbehind-guarded for O(N) worst-case.
-_R, _C = re.compile, r"[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*"
+_R, _C, _M = re.compile, r"[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*", r"(?![\w!?])"
+_P, _V = rf"(?<![\w:])(?:::)?({_C})", r"(?<![\w@:.])(@?[a-z_]\w*)"
+_CR = "create!?|find_or_create_by!?|first_or_create!?"
 _KV = r"(?:^|[\s,(])(?:([A-Za-z_]\w*)\s*:|:([A-Za-z_]\w*)\s*=>)"
 _LEX_RE, _HEAD_RE = _R(r"""\\.|#\{|["'`#{}\n]"""), _R(r"^([a-z_]+)(?![A-Za-z0-9_?:=])")
 _INHERIT_RE, _CONST_RE = _R(rf"^\s*class\s+({_C})\s*<\s*(?:::)?({_C})\b"), _R(rf"^(?:::)?({_C})$")
@@ -42,28 +46,19 @@ _AR_CB_RE = _R(
 _ARROW_RE = _R(r"""=>\s*['"](/?[A-Za-z0-9_/]+#[A-Za-z_]\w*[!?]?)['"]""")
 _OPT_RE, _CUT_RE = _R(_KV), _R(rf"{_KV}|=>|\sdo(?:\s|\||$)|\{{")
 _SYM_RE = _R(r"""(?::([A-Za-z_]\w*[!?]?)|['"]([^'"\n]+)['"])""")
-_LEAD_RE = _R(rf"""(?::([A-Za-z_]\w*[!?]?)|['"]([^'"\n]+)['"]|(?<![\w:])(?:::)?({_C}))""")
-_ID_RE = _R(r"(?<![\w@:.])([a-z_]\w*[!?]?)(?![\w!?])")
+_LEAD_RE = _R(rf"""(?::([A-Za-z_]\w*[!?]?)|['"]([^'"\n]+)['"]|{_P})""")
+_ID_RE = _R(rf"(?<![\w@:.])([a-z_]\w*[!?]?){_M}")
 _AUTH_RE = _R(
     r"(?i)(?:authenticate|authorize|require_auth|require_login|require_admin|require_role|"
     r"verify_jwt|verify_token|check_permission|ensure_authenticated|ensure_logged_in|logged_in)"
 )
 _JOB_RE = _R(
-    rf"(?<![\w:])(?:(?:::)?({_C})|\b(self\.class))"
-    r"(?:\.set\s*\([^()\n]{0,120}\))?\.(perform_later|perform_async|perform_in|perform_at)(?![\w!?])"
+    rf"(?:{_P}|\b(self\.class))(?:\.set\s*\([^()\n]{{0,120}}\))?\."
+    rf"(perform_later|perform_async|perform_in|perform_at){_M}"
 )
-_AR_CLS_RE = _R(
-    rf"(?<![\w:])(?:::)?({_C})\."
-    r"(create!?|find_or_create_by!?|first_or_create!?|update!?|destroy|destroy_all)(?![\w!?])"
-)
-_AR_ASN_RE = _R(
-    rf"(?<![\w@:])(@?[a-z_]\w*)\s*=\s*(?:::)?({_C})\.(new|build|find|find_by!?|"
-    r"first|last|take|where|create!?|find_or_create_by!?|first_or_create!?)(?![\w!?])"
-)
-_AR_INS_RE = _R(
-    r"(?<![\w@:.])(@?[a-z_]\w*)\."
-    r"(save!?|update!?|update_attribute|destroy!?|valid\?|invalid\?|validate!?)(?![\w!?])"
-)
+_AR_CLS_RE = _R(rf"{_P}\.({_CR}|update!?|destroy(?:_all)?){_M}")
+_AR_ASN_RE = _R(rf"{_V}\s*=\s*{_P}\.(new|build|find(?:_by!?)?|first|last|take|where|{_CR}){_M}")
+_AR_INS_RE = _R(rf"{_V}\.(save!?|update(?:!?|_attribute)|destroy!?|(?:in)?valid\?|validate!?){_M}")
 
 
 def _plur(w: str) -> str:
@@ -105,7 +100,7 @@ class _RubyIndex:
         pfx: Sequence[str] = () if path.strip().startswith("/") else mods
         if len(pfx) + len(segs) - 1 > self.max_ns:
             return None
-        for cand in dict.fromkeys((_plur(segs[-1]), segs[-1]) if sing else (segs[-1],)):
+        for cand in (_plur(segs[-1]), segs[-1]) if sing else (segs[-1],):
             parts = (*pfx, *segs[:-1], cand)
             ps = ["".join(x[:1].upper() + x[1:] for x in p.split("_") if x) for p in parts]
             ps[-1] = ps[-1] if ps[-1].endswith("Controller") else f"{ps[-1]}Controller"
@@ -114,7 +109,7 @@ class _RubyIndex:
         return None
 
     def concern_tree(self, cid: str) -> list[str]:
-        out, seen, stk = [], {cid}, [(cid, False)]
+        out, seen, stk = [], {cid}, [(cid, False)] if self.concerns and cid in self.mixins else []
         while stk:
             cur, emit = stk.pop()
             if emit:
@@ -142,7 +137,7 @@ class _RubyIndex:
         return None
 
 
-def _edge(g: Any, s: str, d: str, k: str, ln: int, cf: float, det: str, **kw: Any) -> bool:
+def _edge(g: Any, s: str, d: str, k: str, ln: int, det: str, cf: float = 0.90, **kw: Any) -> bool:
     if s == d:
         return False
     if callable(fn := getattr(g, "add_bridge_edge", None)):
@@ -163,9 +158,7 @@ def _lex_ruby(src: str) -> tuple[str, str]:
                 in_b, ls[i] = not (in_b and (s == "=end" or s.startswith(("=end ", "=end\t")))), ""
         src = "\n".join(ls)
     n, pos, q = len(src), 0, None
-    nc: list[str] = []
-    cd: list[str] = []
-    istk: list[str] = []
+    nc, cd, istk = list[str](), list[str](), list[str]()
     while pos < n:
         m = _LEX_RE.search(src, pos)
         seg = src[pos : n if m is None else m.start()]
@@ -173,8 +166,7 @@ def _lex_ruby(src: str) -> tuple[str, str]:
         cd.append(seg if q is None else " " * len(seg))
         if m is None:
             break
-        tok, pos = m.group(0), m.end()
-        nt = ct = tok
+        nt, ct, tok, pos = m[0], m[0], m[0], m.end()
         if q is not None:
             if tok == "#{" and q in {'"', "`"}:
                 istk.append(q)
@@ -200,18 +192,15 @@ def _lex_ruby(src: str) -> tuple[str, str]:
 def _opts(text: str) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for km in _OPT_RE.finditer(text):
-        if (key := km.group(1) or km.group(2)) not in _OPT_KEYS or key in out:
-            continue
-        if not (s := text[km.end() : km.end() + 512].lstrip()):
+        key, s = km[1] or km[2], text[km.end() : km.end() + 512].lstrip()
+        if key not in _OPT_KEYS or key in out or not s:
             continue
         if s[0] == "[":
-            sub = s[1 : None if (e := s.find("]", 1)) < 0 else e]
-            out[key] = [m.group(1) or m.group(2) for m in _SYM_RE.finditer(sub)]
+            out[key] = [m[1] or m[2] for m in _SYM_RE.finditer(s[1:].split("]", 1)[0])]
         elif s[0] == "%" and len(s) > 2 and s[1] in "iIwW":
-            cl = {"[": "]", "(": ")", "{": "}", "<": ">"}.get(s[2], s[2])
-            out[key] = s[3 : None if (e := s.find(cl, 3)) < 0 else e].split()
-        elif (m := _SYM_RE.match(s)) is not None:
-            out[key] = [m.group(1) or m.group(2)]
+            out[key] = s[3:].split(s[2].translate(str.maketrans("[({<", "])}>")), 1)[0].split()
+        elif m := _SYM_RE.match(s):
+            out[key] = [m[1] or m[2]]
     return out
 
 
@@ -231,14 +220,21 @@ def _inline_body(st: str) -> tuple[str, str]:
 def _build_index(g: Any, files: list[_RbFile]) -> _RubyIndex:
     idx, sraw, pend = _RubyIndex(), [], []
 
+    def _cur(rem: list[tuple[int, int, str]], ac: list[tuple[int, int, str]], ln: int) -> str:
+        while rem and rem[-1][0] <= ln:
+            ac.append(rem.pop())
+        while ac and -ac[-1][1] < ln:
+            ac.pop()
+        return ac[-1][2] if ac else ""
+
     def _rec(cid: str, rel: str, ln: int, kw: str, rest: str, inc: bool) -> None:
         if kw.endswith(("before_action", "before_filter")):
             fk = "skip" if kw[0] == "s" else "prepend" if kw[0] == "p" else "before"
             op, names = _opts(rest), _lead(rest)
             os_ = frozenset(op["only"]) if "only" in op else None
             es = frozenset(op.get("except", ()))
-            seq = list(reversed(names)) if fk == "prepend" else names
-            idx.filters[cid, inc].extend((fk, fn, ln, rel, os_, es) for fn in seq)
+            for fn in names[::-1] if fk == "prepend" else names:
+                idx.filters[cid, inc].append((fk, fn, ln, rel, os_, es))
         elif _AR_CB_RE.match(kw) and (names := _lead(rest)):
             if kw == "skip_callback":
                 idx.skip_cbs[cid].add(names[2] if len(names) >= 3 else names[-1])
@@ -251,9 +247,7 @@ def _build_index(g: Any, files: list[_RbFile]) -> _RubyIndex:
         lctrs = [s for s in lctrs if not s.symbol_id.endswith(":module")]
         if not lctrs:
             continue
-        meths = [s for s in syms if s.kind in {"method", "function"}]
-        pmap: dict[str, str] = {}
-        ms_map: dict[int, list[str]] = defaultdict(list)
+        pmap, ms_map = dict[str, str](), defaultdict[int, list[str]](list)
         for s in lctrs:
             cid = s.symbol_id
             fqn = (s.qualified_name or s.name).strip().lstrip(":").replace(".", "::")
@@ -267,44 +261,37 @@ def _build_index(g: Any, files: list[_RbFile]) -> _RubyIndex:
                 if mids:
                     idx.methods[cid].setdefault(mn, mids[0])
                     idx.owner_of.setdefault(mids[0], cid)
+        cr = sorted(((c.line_start, -c.line_end, c.symbol_id) for c in lctrs), reverse=True)
+        meths = [s for s in syms if s.kind in {"method", "function"}]
+        meths.sort(key=lambda m: m.line_start)
+        rem, ac = cr.copy(), cr[:0]
         for s in meths:
             ms_map[s.line_start].append(mname := s.name.removeprefix("self."))
             if not s.is_declaration:
-                cs = [c for c in lctrs if c.line_start <= s.line_start <= c.line_end]
                 pn = (s.parent_name or "").strip().lstrip(":").replace(".", "::")
-                fb_c = pmap.get(s.parent_name) or pmap.get(pn)
-                if oc := min(cs, key=lambda c: c.line_end - c.line_start).symbol_id if cs else fb_c:
+                if oc := _cur(rem, ac, s.line_start) or pmap.get(s.parent_name) or pmap.get(pn):
                     idx.methods[oc].setdefault(mname, s.symbol_id)
                     idx.owner_of[s.symbol_id] = oc
-        cr = sorted((c.line_start, c.line_end, c.symbol_id) for c in lctrs)
-        mr = sorted((m.line_start, m.line_end) for m in meths)
-        ci = mi = m_end = 0
-        ac: list[tuple[int, int, str]] = []
-        vis: dict[str, str] = {}
+        mr, m_end, ac = [(m.line_start, m.line_end) for m in reversed(meths)], 0, cr[:0]
+        vis: dict[str, bool] = {}
         inc_d: dict[str, int] = defaultdict(int)
         for ln, line in enumerate(nc_l, 1):
-            while ci < len(cr) and cr[ci][0] <= ln:
-                ac.append(cr[ci])
-                ci += 1
-            ac = [c for c in ac if c[1] >= ln]
-            while mi < len(mr) and mr[mi][0] <= ln:
-                m_end, mi = max(m_end, mr[mi][1]), mi + 1
-            if not ac or not (st := line.strip()):
+            while mr and mr[-1][0] <= ln:
+                m_end = max(m_end, mr.pop()[1])
+            if not (cid := _cur(cr, ac, ln)) or not (st := line.strip()):
                 continue
-            cid = min(ac, key=lambda t: t[1] - t[0])[2]
             hm = _HEAD_RE.match(st)
             kw, rest = (hm.group(1), st[hm.end() :].strip()) if hm else ("", "")
             if kw in {"private", "protected", "public"}:
-                if rest.startswith("def "):
-                    if kw != "public":
-                        tok = re.split(r"[(;\s]", rest[4:].lstrip(), maxsplit=1)[0]
-                        idx.priv[cid].add(tok.removeprefix("self."))
+                if rest.startswith("def ") and kw != "public":
+                    tok = re.split(r"[(;\s]", rest[4:].lstrip(), maxsplit=1)[0]
+                    idx.priv[cid].add(tok.removeprefix("self."))
                 elif ln > m_end and not rest:
-                    vis[cid] = kw
+                    vis[cid] = kw != "public"
                 elif ln > m_end and kw != "public" and rest.startswith(":"):
                     idx.priv[cid].update(_lead(rest))
             elif ln <= m_end:
-                if vis.get(cid) in {"private", "protected"} and ln in ms_map:
+                if vis.get(cid) and ln in ms_map:
                     idx.priv[cid].update(ms_map[ln])
             elif inc_d[cid] > 0 and (st in {"end", "}"} or st.startswith(("end ", "end;", "}"))):
                 inc_d[cid] -= 1
@@ -335,53 +322,48 @@ def _build_index(g: Any, files: list[_RbFile]) -> _RubyIndex:
 
 
 def _process_routes(g: Any, idx: _RubyIndex, rel: str, syms: list[Any], nc_l: list[str]) -> None:
-    fb = next((s for s in syms if s.kind in {"module", "route"}), None)
-    mods: list[str] = []
+    fb, mods = next((s for s in syms if s.kind in {"module", "route"}), None), list[str]()
     stk: list[tuple[int, str | None]] = [(0, None)]
 
     def _link(vb: str, cp: str, acts: Sequence[str], ln: int, sg: bool = False) -> None:
-        if (cid := idx.resolve_ctrl(cp, mods, sg)) is None:
-            return
-        src, fqn = g._enclosing_symbol(rel, ln) or fb, idx.fqn[cid]
-        for a in acts:
-            if mid := idx.resolve_method(cid, a):
-                g.symbols[mid].is_entrypoint = True
-                idx.routed.add(mid)
-                if src is not None:
-                    _edge(g, src.symbol_id, mid, "direct", ln, 0.92, f"rails_route:{vb}:{fqn}#{a}")
+        if cid := idx.resolve_ctrl(cp, mods, sg):
+            src, fqn = g._enclosing_symbol(rel, ln) or fb, idx.fqn[cid]
+            for a in acts:
+                if mid := idx.resolve_method(cid, a):
+                    g.symbols[mid].is_entrypoint = True
+                    idx.routed.add(mid)
+                    if src is not None:
+                        det = f"rails_route:{vb}:{fqn}#{a}"
+                        _edge(g, src.symbol_id, mid, "direct", ln, det, 0.92)
 
     def _step(st: str, ln: int, ctrl: str | None) -> tuple[list[str], str | None] | None:
-        hm = _HEAD_RE.match(st)
-        kw = hm.group(1) if hm else ""
+        kw = hm.group(1) if (hm := _HEAD_RE.match(st)) else ""
         op = bool(_BLK_RE.search(st)) and not st.endswith((" end", ";end", "}"))
         if kw not in _VERBS and kw not in _SCOPES and kw not in {"resources", "resource"}:
             return ([], ctrl) if op else None
         rest, o = (st[hm.end() :].strip() if hm else ""), _opts(st)
-        ld = _lead(rest)
+        ld, arg = (xs := _lead(rest)), (xs[0] if xs else "")
         mo, co, ao = (o[k][0] if o.get(k) else "" for k in ("module", "controller", "action"))
         add_m = [p for p in mo.strip("/").split("/") if p]
         if kw in _SCOPES:
             if not op:
                 return None
             if kw == "namespace":
-                return ([p for p in (mo or (ld[0] if ld else "")).strip("/").split("/") if p], ctrl)
+                return ([p for p in (mo or arg).strip("/").split("/") if p], ctrl)
             if kw == "scope":
                 return (add_m, co or ctrl)
-            return ([], (ld[0] if ld else ctrl) if kw == "controller" else ctrl)
+            return ([], (arg or ctrl) if kw == "controller" else ctrl)
         if kw in {"resources", "resource"}:
-            sing = kw == "resource"
-            os_, es = (set(o["only"]) if "only" in o else None), set(o.get("except", ()))
-            base = _PLURAL[1:] if sing else _PLURAL
+            sing, os_ = kw == "resource", (set(o["only"]) if "only" in o else None)
+            es, base = set(o.get("except", ())), (_PLURAL[1:] if sing else _PLURAL)
             acts = [a for a in base if (os_ is None or a in os_) and a not in es]
             prev = len(mods)
             mods.extend(add_m)
             for rn in ld:
                 _link(kw, co or rn, acts, ln, sing and not co)
             del mods[prev:]
-            nc_c = co or (_plur(ld[0]) if sing else ld[0]) if ld else ctrl
-            return (add_m, nc_c) if op else None
-        tv, arg = o.get("to"), (ld[0] if ld else "")
-        to_s = tv[0] if tv else (am.group(1) if (am := _ARROW_RE.search(rest)) else "")
+            return (add_m, co or (_plur(arg) if sing else arg) if arg else ctrl) if op else None
+        to_s = o["to"][0] if o.get("to") else (am[1] if (am := _ARROW_RE.search(rest)) else "")
         if "#" in to_s or "#" in arg:
             c, a = (to_s if "#" in to_s else arg).split("#", 1)
             _link(kw, c, (a,), ln)
@@ -398,11 +380,9 @@ def _process_routes(g: Any, idx: _RubyIndex, rel: str, syms: list[Any], nc_l: li
         if depth < 8 and (ib := _inline_body(st))[0]:
             prev, pushed = len(mods), _step(ib[0], ln, stk[-1][1])
             stk.append((prev, pushed[1] if pushed else stk[-1][1]))
-            if pushed:
-                mods.extend(pushed[0])
-            for sub in ib[1].split(";"):
-                if s := sub.strip():
-                    _exec(s, ln, depth + 1)
+            mods.extend(pushed[0] if pushed else ())
+            for s in (x.strip() for x in ib[1].split(";") if x.strip()):
+                _exec(s, ln, depth + 1)
             del mods[stk.pop()[0] :]
         elif (pushed := _step(st, ln, stk[-1][1])) is not None and depth == 0:
             stk.append((len(mods), pushed[1]))
@@ -421,99 +401,111 @@ def _process_routes(g: Any, idx: _RubyIndex, rel: str, syms: list[Any], nc_l: li
 
 
 def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
+    def _eval_filters(seq: Sequence[_Filter], mn: str | None = None) -> list[_Filter]:
+        prep: dict[str, _Filter] = {}
+        post: dict[str, _Filter] = {}
+        for d in seq:
+            if mn is None or ((d[4] is None or mn in d[4]) and mn not in d[5]):
+                prep.pop(d[1], None)
+                post.pop(d[1], None)
+                if d[0] != "skip":
+                    (prep if d[0] == "prepend" else post)[d[1]] = d
+        return [*reversed(prep.values()), *post.values()]
+
     cbf = {rel: cd_l for rel, _s, _n, cd_l in files}
+    cm_all = {mn for c in idx.concerns for mn in idx.methods.get(c, ()) if mn not in _SKIP_M}
     for cid, mix in idx.mixins.items():
         own = idx.methods.get(cid, {})
-        cmeths: dict[str, tuple[str, str]] = {}
         for verb, tid, ln in mix:
-            if tid not in idx.concerns:
-                continue
-            tfqn = idx.fqn[tid]
-            _edge(g, cid, tid, "polymorphic_impl", ln, 0.90, f"rails_concern_{verb}:{tfqn}")
-            for mn, tmid in idx.methods.get(tid, {}).items() if verb == "prepend" else ():
-                if mn not in _SKIP_M and (omid := own.get(mn)):
-                    det = f"rails_concern_prepend:{tfqn}#{mn}"
-                    _edge(g, omid, tmid, "polymorphic_impl", ln, 0.90, det)
-        for tid in idx.concern_tree(cid):
-            for mn, tmid in idx.methods.get(tid, {}).items():
-                if mn not in _SKIP_M:
-                    cmeths.setdefault(mn, (tmid, idx.fqn[tid]))
-        for mn, mid in own.items() if cmeths else ():
+            if tid in idx.concerns:
+                tfqn = idx.fqn[tid]
+                _edge(g, cid, tid, "polymorphic_impl", ln, f"rails_concern_{verb}:{tfqn}")
+                for mn, tmid in idx.methods.get(tid, {}).items() if verb == "prepend" else ():
+                    if mn not in _SKIP_M and (omid := own.get(mn)):
+                        det = f"rails_concern_prepend:{tfqn}#{mn}"
+                        _edge(g, omid, tmid, "polymorphic_impl", ln, det)
+        cmeths: dict[str, tuple[str, str]] | None = None
+        for mid in own.values() if cm_all else ():
             sym, seen, s_i = g.symbols[mid], set(), max(0, g.symbols[mid].line_start - 1)
             for ln, line in enumerate(cbf.get(sym.file_path, ())[s_i : sym.line_end], s_i + 1):
                 for im in _ID_RE.finditer(line):
-                    cal = im.group(1)
-                    if cal != mn and cal not in own and cal in cmeths and cal not in seen:
-                        seen.add(cal)
-                        det = f"rails_concern_method:{cmeths[cal][1]}#{cal}"
-                        _edge(g, mid, cmeths[cal][0], "polymorphic_impl", ln, 0.88, det)
-    gfn = getattr(g, "add_bridge_guard", None)
-    cbs_by_m: dict[str, list[tuple[_Cb, str]]] = {}
-    for cid in idx.fqn:
+                    if (cal := im[1]) in cm_all and cal not in own and cal not in seen:
+                        if cmeths is None:
+                            cmeths = {}
+                            for tid in idx.concern_tree(cid):
+                                for mn, tmid in idx.methods.get(tid, {}).items():
+                                    if mn not in _SKIP_M:
+                                        cmeths.setdefault(mn, (tmid, idx.fqn[tid]))
+                        if cal in cmeths:
+                            seen.add(cal)
+                            det = f"rails_concern_method:{cmeths[cal][1]}#{cal}"
+                            _edge(g, mid, cmeths[cal][0], "polymorphic_impl", ln, det, 0.88)
+    gfn, find = getattr(g, "add_bridge_guard", None), g._find_preferred_symbol
+    known = {s.name.removeprefix("self.") for s in g.symbols.values()}
+    live_f: dict[tuple[str, bool], list[_Filter]] = {}
+    for k, fs in idx.filters.items():
+        if lv := [d for d in fs if d[1] in known or (callable(gfn) and _AUTH_RE.search(d[1]))]:
+            live_f[k] = lv
+    cbs_by_m: dict[str, list[tuple[_Cb, str]]] = defaultdict(list)
+    act = {k[0] for k in (*live_f, *idx.cbs)} | set(idx.skip_cbs)
+    act |= {c for c, ms in idx.mixins.items() if any(t in idx.concerns for _, t, _ in ms)}
+    act |= {c for c in idx.fqn if "Controller" in g.symbols[c].signature}
+    na: dict[str, str] = {}
+    for c in idx.super_of if (live_f or idx.cbs) else ():
+        if c not in na:
+            path, cur = {c: None}, idx.super_of.get(c, "")
+            while cur and cur not in na and cur not in act and cur not in path:
+                path[cur], cur = None, idx.super_of.get(cur, "")
+            na.update(dict.fromkeys(path, cur if cur in act else na.get(cur, "")))
+    for cid in idx.fqn if (live_f or idx.cbs) else ():
         if (csym := g.symbols[cid]).kind != "class":
             continue
-        chain, seen_a, cur = [cid], {cid}, idx.super_of.get(cid, "")
-        while cur and cur not in seen_a:
-            seen_a.add(cur)
-            chain.insert(0, cur)
-            cur = idx.super_of.get(cur, "")
-        decls: list[_Filter] = []
+        ch, cur = {cid: None}, na.get(cid, "")
+        while cur and cur not in ch:
+            ch[cur], cur = None, na.get(cur, "")
+        chain = list(reversed(ch))
+        keys = [k for a in chain for k in (*((c, True) for c in idx.concern_tree(a)), (a, False))]
+        decls = [f for k in keys for f in live_f.get(k, ())]
         skipped = {s for a in chain for s in idx.skip_cbs.get(a, ())}
-        ar_res: list[tuple[_Cb, str]] = []
-        for a in chain:
-            for k in (*((c, True) for c in idx.concern_tree(a)), (a, False)):
-                decls.extend(idx.filters.get(k, ()))
-                for cb in idx.cbs.get(k, ()):
-                    if cb[1] not in skipped and (cmid := idx.resolve_method(cid, cb[1])):
-                        ar_res.append((cb, cmid))
-                        det = f"rails_ar_callback:{cb[0]}:{cb[1]}"
-                        _edge(g, cid, cmid, "callback", cb[2], 0.90, det)
-        if ar_res:
-            cbs_by_m[cid] = ar_res
-        is_c = csym.name.endswith("Controller") or bool(idx.filters.get((cid, False)))
-        if not decls or not (is_c or any("Controller" in g.symbols[a].signature for a in chain)):
+        for k in keys:
+            for cb in idx.cbs.get(k, ()):
+                if cb[1] not in skipped and (cmid := idx.resolve_method(cid, cb[1])):
+                    cbs_by_m[cid].append((cb, cmid))
+                    _edge(g, cid, cmid, "callback", cb[2], f"rails_ar_callback:{cb[0]}:{cb[1]}")
+        if not decls or not idx.methods.get(cid):
             continue
-        comp: list[_Filter] = []
-        for d in decls:
+        is_c = csym.name.endswith("Controller") or bool(idx.filters.get((cid, False)))
+        if not (is_c or any("Controller" in g.symbols[a].signature for a in chain)):
+            continue
+        tcache: dict[str, tuple[str | None, bool]] = {}
+        killed, fp, comp_r = set[str](), csym.file_path, decls[:0]
+        for d in reversed(decls):
+            if (fn := d[1]) in killed:
+                continue
             if d[4] is None and not d[5]:
-                comp = [x for x in comp if x[1] != d[1]]
-            if d[0] != "skip" or d[4] is not None or d[5]:
-                comp.append(d)
+                killed.add(fn)
+                if d[0] == "skip":
+                    continue
+            if fn not in tcache:
+                t = (idx.resolve_method(cid, fn) or find(fp, fn)) if fn in known else None
+                tcache[fn] = (t, bool(callable(gfn) and _AUTH_RE.search(fn)))
+            if tcache[fn][0] or tcache[fn][1]:
+                comp_r.append(d)
+        if not (comp := comp_r[::-1]):
+            continue
         fnames, priv = {d[1] for d in decls if d[0] != "skip"}, idx.priv.get(cid, set())
-        tcache: dict[str, str | None] = {}
-        for mn, amid in idx.methods.get(cid, {}).items() if comp else ():
+        ba = None if any(d[4] is not None or d[5] for d in comp) else _eval_filters(comp)
+        for mn, amid in idx.methods.get(cid, {}).items():
             if mn == "initialize" or (amid not in idx.routed and (mn in priv or mn in fnames)):
                 continue
-            active: list[_Filter] = []
-            for d in comp:
-                if (d[4] is not None and mn not in d[4]) or mn in d[5]:
-                    continue
-                active = [x for x in active if x[1] != d[1]]
-                if d[0] != "skip":
-                    active.insert(0 if d[0] == "prepend" else len(active), d)
             asym = g.symbols[amid]
-            for fk, fn, ln, rel, _o, _e in active:
-                if fn not in tcache:
-                    fn_t = idx.resolve_method(cid, fn)
-                    tcache[fn] = fn_t or g._find_preferred_symbol(csym.file_path, fn)
-                if tgt := tcache[fn]:
+            for fk, fn, ln, rel, _o, _e in _eval_filters(comp, mn) if ba is None else ba:
+                if tgt := tcache[fn][0]:
                     det = f"rails_{'prepend_' if fk == 'prepend' else ''}before_action:{fn}"
-                    _edge(g, amid, tgt, "middleware", ln, 0.90, det, record_middleware=True)
-                if callable(gfn) and _AUTH_RE.search(fn):
+                    _edge(g, amid, tgt, "middleware", ln, det, record_middleware=True)
+                if tcache[fn][1] and callable(gfn):
                     kw = {"kind": "auth_check", "file_path": rel, "line": ln}
                     gfn(amid, **kw, symbol=asym.qualified_name, detail=f"{fk}_before_action :{fn}")
-    for rel, _syms, _nc, cd_l in files:
-        for ln, line in enumerate(cd_l, 1):
-            if "perform_" not in line or (caller := g._enclosing_symbol(rel, ln)) is None:
-                continue
-            oc = idx.owner_of.get(caller.symbol_id)
-            sc = idx.fqn[oc] if oc else (caller.parent_name or "").replace(".", "::")
-            for jm in _JOB_RE.finditer(line):
-                jc = oc if jm.group(2) else idx.resolve_const(jm.group(1) or "", sc)
-                if jc and (pm := idx.resolve_method(jc, "perform")):
-                    det = f"rails_job:{idx.fqn[jc]}.{jm.group(3)}->perform"
-                    cf = 0.90 if jm.group(1) else 0.88
-                    _edge(g, caller.symbol_id, pm, "async_task", ln, cf, det, upgrade_direct=True)
     op_map = {"d": "destroy", "v": "validate", "i": "validate", "u": "update"}
 
     def _matches(cb: _Cb, op: str) -> bool:
@@ -532,7 +524,20 @@ def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
             if (not iv_only or v[0] == "@") and (mc := idx.resolve_const(mr)) and mc in cbs_by_m:
                 dst[v] = (mc, "create" if ct in {"new", "build"} else "update")
 
-    for _rel, syms, _nc, cd_l in files if cbs_by_m else ():
+    for rel, syms, _nc, cd_l in files:
+        for ln, line in enumerate(cd_l, 1):
+            if "perform_" not in line or (caller := g._enclosing_symbol(rel, ln)) is None:
+                continue
+            oc = idx.owner_of.get(caller.symbol_id)
+            sc = idx.fqn[oc] if oc else (caller.parent_name or "").replace(".", "::")
+            for jm in _JOB_RE.finditer(line):
+                jc = oc if jm.group(2) else idx.resolve_const(jm.group(1) or "", sc)
+                if jc and (pm := idx.resolve_method(jc, "perform")):
+                    det = f"rails_job:{idx.fqn[jc]}.{jm.group(3)}->perform"
+                    cf = 0.90 if jm.group(1) else 0.88
+                    _edge(g, caller.symbol_id, pm, "async_task", ln, det, cf, upgrade_direct=True)
+        if not cbs_by_m:
+            continue
         ivars: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
         meths = [s for s in syms if s.kind in {"method", "function"} and not s.is_declaration]
         for sym in meths:
@@ -550,8 +555,7 @@ def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
                     _scan_asn(line, lt)
                 trigs: list[tuple[str, str]] = []
                 for cm in _AR_CLS_RE.finditer(line):
-                    if (mc := idx.resolve_const(cm.group(1))) and mc in cbs_by_m:
-                        m = cm.group(2)
+                    if (mc := idx.resolve_const(cm[1])) and mc in cbs_by_m and (m := cm[2]):
                         op = "create" if "create" in m else "destroy" if m[0] == "d" else "update"
                         trigs.append((mc, op))
                 for im in _AR_INS_RE.finditer(line):
@@ -563,7 +567,7 @@ def _apply_bridges_core(g: Any, idx: _RubyIndex, files: list[_RbFile]) -> None:
                         if cmid != sym.symbol_id and (cb[0], cmid) not in seen and _matches(cb, op):
                             seen.add((cb[0], cmid))
                             det = f"rails_ar_{cb[0]}:{idx.fqn[mc]}#{cb[1]}"
-                            _edge(g, sym.symbol_id, cmid, "callback", ln, 0.88, det)
+                            _edge(g, sym.symbol_id, cmid, "callback", ln, det, 0.88)
 
 
 def apply_ruby_bridges(

@@ -55,24 +55,25 @@ class _BaseFakeGraph:
             lambda: defaultdict(list)
         )
         self.edges: list[_FakeEdge] = []
+        self._edge_keys: set[tuple[str, str, str, str]] = set()
+        self._by_name: dict[str, list[str]] = defaultdict(list)
         self.guards: list[tuple[str, dict[str, Any]]] = []
         self._route_middleware: dict[str, list[str]] = defaultdict(list)
 
     def add_sym(self, sym: _FakeSym, *, owner_cid: str | None = None) -> _FakeSym:
         self.symbols[sym.symbol_id] = sym
         self.by_file[sym.file_path].append(sym.symbol_id)
+        self._by_name[sym.name].append(sym.symbol_id)
         if owner_cid and sym.kind in {"method", "function"}:
             self.methods_by_class[owner_cid][sym.name.removeprefix("self.")].append(sym.symbol_id)
         return sym
 
     def _find_preferred_symbol(self, from_file: str, name: str) -> str | None:
-        for sid in self.by_file.get(from_file, ()):
-            if self.symbols[sid].name == name:
+        cands = self._by_name.get(name, ())
+        for sid in cands:
+            if self.symbols[sid].file_path == from_file:
                 return sid
-        for sid, sym in self.symbols.items():
-            if sym.name == name:
-                return sid
-        return None
+        return cands[0] if cands else None
 
     def _enclosing_symbol(self, file_path: str, line: int) -> _FakeSym | None:
         hits = [
@@ -99,14 +100,10 @@ class _BaseFakeGraph:
         _ = upgrade_direct
         if src_id == dst_id:
             return False
-        for existing in self.edges:
-            if (
-                existing.src_id == src_id
-                and existing.dst_id == dst_id
-                and existing.edge_kind == edge_kind
-                and existing.detail == detail
-            ):
-                return False
+        key = (src_id, dst_id, edge_kind, detail)
+        if key in self._edge_keys:
+            return False
+        self._edge_keys.add(key)
         self.edges.append(_FakeEdge(src_id, dst_id, edge_kind, line, confidence, detail))
         if record_middleware or (record_middleware is None and edge_kind == "middleware"):
             if dst_id not in self._route_middleware[src_id]:
@@ -1225,6 +1222,75 @@ def test_64kb_adversarial_redos_all_regexes_and_e2e() -> None:
             + [f"  def m{i}; end" for i in range(1800)]
             + ["end"],
         ),
+        "controller_single_line_4k_before_action": (
+            "app/controllers/big_filters_controller.rb",
+            [
+                "class BigFiltersController < ApplicationController",
+                "  before_action " + ", ".join(f":f{i}" for i in range(4000)),
+            ]
+            + [f"  def a{j}; end" for j in range(20)]
+            + ["end"],
+        ),
+        "controller_1500_before_action_50_actions": (
+            "app/controllers/many_filters_controller.rb",
+            ["class ManyFiltersController < ApplicationController"]
+            + [f"  before_action :f{i}" for i in range(1500)]
+            + [f"  def a{j}; end" for j in range(50)]
+            + ["end"],
+        ),
+        "controller_2500_before_action_5_actions": (
+            "app/controllers/huge_filters_controller.rb",
+            ["class HugeFiltersController < ApplicationController"]
+            + [f"  before_action :f{i}" for i in range(2500)]
+            + [f"  def a{j}; end" for j in range(5)]
+            + ["end"],
+        ),
+        "models_2100_classes_with_methods": (
+            "app/models/many_models.rb",
+            [line for i in range(2100) for line in (f"class C{i}", f"  def m{i}; end", "end")],
+        ),
+        "modules_1500_nested": (
+            "app/models/nested_mods.rb",
+            [f"module M{i}" for i in range(1500)] + ["  def leaf; end"] + ["end"] * 1500,
+        ),
+        "chained_inheritance_2000_classes": (
+            "app/controllers/chain_ctrl.rb",
+            [
+                "class C0 < ApplicationController",
+                "  before_action :authenticate_user!",
+                "  def authenticate_user!; end",
+                "end",
+            ]
+            + [line for i in range(1, 2000) for line in (f"class C{i} < C{i - 1}", "end")]
+            + ["class LeafController < C1999", "  def index; end", "end"],
+        ),
+        "chained_concerns_1000": (
+            "app/models/concerns_chain.rb",
+            ["module K0", "  extend ActiveSupport::Concern", "  def helper_x; end", "end"]
+            + [
+                line
+                for i in range(1, 1000)
+                for line in (
+                    f"module K{i}",
+                    "  extend ActiveSupport::Concern",
+                    f"  include K{i - 1}",
+                    "end",
+                )
+            ],
+        ),
+        "chained_controllers_500_unres": (
+            "app/controllers/chained_unres.rb",
+            [
+                line
+                for i in range(500)
+                for line in (
+                    f"class Ctrl{i} < {'Ctrl' + str(i - 1) if i > 0 else 'ApplicationController'}",
+                    f"  before_action :f{i}",
+                    f"  def a{i}; end",
+                    "end",
+                )
+            ],
+        ),
         "service_64k_lexer_and_ar": (
             "app/services/adv_service.rb",
             [
@@ -1242,10 +1308,99 @@ def test_64kb_adversarial_redos_all_regexes_and_e2e() -> None:
 
     for label, (rel, lines) in e2e_cases.items():
         g = _FakeGraph()
-        if rel.endswith("controller.rb"):
+        if label == "controller_64k_many_methods":
             meths = {f"m{i}": (i + 3, i + 3) for i in range(1800)}
             _add_ruby_class(g, rel, "BigController", meths, line_start=1, line_end=len(lines))
-        elif rel.endswith("service.rb"):
+        elif label == "controller_single_line_4k_before_action":
+            meths = {f"a{j}": (j + 3, j + 3) for j in range(20)}
+            _add_ruby_class(
+                g, rel, "BigFiltersController", meths, line_start=1, line_end=len(lines)
+            )
+        elif label == "controller_1500_before_action_50_actions":
+            meths = {f"a{j}": (1502 + j, 1502 + j) for j in range(50)}
+            _add_ruby_class(
+                g, rel, "ManyFiltersController", meths, line_start=1, line_end=len(lines)
+            )
+        elif label == "controller_2500_before_action_5_actions":
+            meths = {f"a{j}": (2502 + j, 2502 + j) for j in range(5)}
+            _add_ruby_class(
+                g, rel, "HugeFiltersController", meths, line_start=1, line_end=len(lines)
+            )
+        elif label == "models_2100_classes_with_methods":
+            for i in range(2100):
+                base_ln = i * 3 + 1
+                _add_ruby_class(
+                    g,
+                    rel,
+                    f"C{i}",
+                    {f"m{i}": (base_ln + 1, base_ln + 1)},
+                    line_start=base_ln,
+                    line_end=base_ln + 2,
+                )
+        elif label == "modules_1500_nested":
+            tot_ln = len(lines)
+            for i in range(1500):
+                _add_ruby_class(
+                    g,
+                    rel,
+                    f"M{i}",
+                    {"leaf": (1501, 1501)} if i == 1499 else {},
+                    kind="module",
+                    line_start=i + 1,
+                    line_end=tot_ln - i,
+                )
+        elif label == "chained_inheritance_2000_classes":
+            _add_ruby_class(
+                g,
+                rel,
+                "C0",
+                {"authenticate_user!": (3, 3)},
+                line_start=1,
+                line_end=4,
+                signature="class C0 < ApplicationController",
+            )
+            for i in range(1, 2000):
+                st = 5 + (i - 1) * 2
+                _add_ruby_class(
+                    g,
+                    rel,
+                    f"C{i}",
+                    {},
+                    line_start=st,
+                    line_end=st + 1,
+                    signature=f"class C{i} < C{i - 1}",
+                )
+            leaf_st = 5 + 1999 * 2
+            _add_ruby_class(
+                g,
+                rel,
+                "LeafController",
+                {"index": (leaf_st + 1, leaf_st + 1)},
+                line_start=leaf_st,
+                line_end=leaf_st + 2,
+                signature="class LeafController < C1999",
+            )
+        elif label == "chained_concerns_1000":
+            _add_ruby_class(
+                g, rel, "K0", {"helper_x": (3, 3)}, kind="module", line_start=1, line_end=4
+            )
+            for i in range(1, 1000):
+                st = 5 + (i - 1) * 4
+                _add_ruby_class(g, rel, f"K{i}", {}, kind="module", line_start=st, line_end=st + 3)
+        elif label == "chained_controllers_500_unres":
+            for i in range(500):
+                st = 1 + i * 4
+                sup = f"Ctrl{i - 1}" if i > 0 else "ApplicationController"
+                _add_ruby_class(
+                    g,
+                    rel,
+                    f"Ctrl{i}",
+                    {f"a{i}": (st + 2, st + 2)},
+                    line_start=st,
+                    line_end=st + 3,
+                    signature=f"class Ctrl{i} < {sup}",
+                )
+        elif label == "service_64k_lexer_and_ar":
             _add_ruby_class(
                 g, rel, "AdvService", {"run": (2, 7)}, line_start=1, line_end=len(lines)
             )
