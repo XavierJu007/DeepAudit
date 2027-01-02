@@ -287,7 +287,7 @@ def _check_segment(ctx: _Ctx, start: int, end: int, sc: _Scope, extra: int = 0) 
     cache: dict[int, str] = {}
     a_ranges = [(start, end)]
     if not sc.is_async:
-        a_ranges = [(start + m.end(), end) for m in _ASYNC_ARW_RE.finditer(seg)]
+        a_ranges = [(start + am.end(), end)] if (am := _ASYNC_ARW_RE.search(seg)) else []
     for a_s, a_e in a_ranges:
         aseg = ctx.clean[a_s:a_e]
         for rx, lbl in _SYNC_RULES:

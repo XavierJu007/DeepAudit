@@ -74,13 +74,14 @@ public class OrderService
             return t.Result;
         };
         var inlineFn = async () => t.GetAwaiter().GetResult();
+        var multiArg = Call(async () => 1, async () => t.Result);
     }
 }
 """
     findings = _analyze_csharp("Services/OrderService.cs", code)
     _assert_schema(findings, "Services/OrderService.cs")
     sync_findings = [f for f in findings if f["vulnerability_type"] == "blocking_in_async"]
-    assert len(sync_findings) == 10
+    assert len(sync_findings) == 11
     assert all(f["rule_id"] == "perf-blocking-in-async" for f in sync_findings)
     assert all(f["category"] == "concurrency" for f in sync_findings)
     assert all(f["severity"] == "high" for f in sync_findings)
@@ -544,6 +545,10 @@ _context.Users.ToList().Where(u => u.IsActive)";
         (
             "generic_and_attr_spam",
             "[Attr]" * 5500 + "public void F() { " + "List<" * 6600 + "int x; }",
+        ),
+        (
+            "multi_async_arrow_args",
+            "class C { void F() { var x = Call(" + "async () => 1, " * 4400 + "0); } }",
         ),
     ],
 )
