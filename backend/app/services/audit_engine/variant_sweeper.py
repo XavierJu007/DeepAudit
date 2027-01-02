@@ -26,7 +26,7 @@ MAX_SNIPPET_CHARS = 400
 _SWEEP_DEADLINE_SECS = 5.0
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?{]|[+*]\s*[+*]")
 _AST_METAVAR_RE = re.compile(r"\$\$\$|\$[A-Z_][A-Z0-9_]*")
-_BRACE_QUANT_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
+_BRACE_QUANT_RE = re.compile(r"\{(\d*)(?:,(\d*))?\}")
 
 _GENERIC_CALL_NAMES = frozenset(
     {
@@ -142,90 +142,120 @@ class VariantMatch:
         }
 
 
+def _sweep_quantifier_info(pattern: str, pos: int) -> tuple[bool | None, bool, int]:
+    """Return (quant_multi, is_unbounded, next_pos) for a quantifier at pos."""
+    n = len(pattern)
+    if pos >= n:
+        return None, False, pos
+    ch = pattern[pos]
+    if ch in {"*", "+"}:
+        end = pos + 1
+        if end < n and pattern[end] in {"?", "+"}:
+            end += 1
+        return True, True, end
+    if ch == "?":
+        end = pos + 1
+        if end < n and pattern[end] in {"?", "+"}:
+            end += 1
+        return False, False, end
+    if ch != "{":
+        return None, False, pos
+    bm = _BRACE_QUANT_RE.match(pattern, pos)
+    if bm is None:
+        return None, False, pos
+    min_str, max_str = bm.group(1), bm.group(2)
+    if not min_str and max_str is None:
+        return None, False, pos
+    min_rep = int(min_str) if min_str else 0
+    is_unbounded = max_str == ""
+    quant_multi = (max_str is not None and (max_str == "" or int(max_str) > 1)) or (
+        max_str is None and min_rep > 1
+    )
+    end = bm.end()
+    if end < n and pattern[end] in {"?", "+"}:
+        end += 1
+    return quant_multi, is_unbounded, end
+
+
 def _has_unsafe_regex_nesting(pattern: str) -> bool:
-    """Reject quantified groups containing inner quantifiers or alternations, and unbalanced parens."""
-    stack: list[dict[str, bool]] = []
-    in_class = False
-    last_was_group = False
-    prev_group: dict[str, bool] | None = None
+    """Reject quantified groups with inner quantifiers/alternations, adjacent unbounded quantifiers, and unbalanced parens."""
+    # Each frame tracks [has_quant, has_alt, prev_atom_unbounded]; stack[0] is the top-level pattern.
+    stack: list[list[bool]] = [[False, False, False]]
     i = 0
     n = len(pattern)
     while i < n:
         ch = pattern[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            last_was_group = False
-            continue
-        if in_class:
-            if ch == "]":
-                in_class = False
-            i += 1
-            last_was_group = False
+        if ch == "\\":
+            escaped = pattern[i + 1] if i + 1 < n else ""
+            i += 2 if i + 1 < n else 1
+            quant_multi, is_unbounded, i = _sweep_quantifier_info(pattern, i)
+            if is_unbounded:
+                if stack[-1][2]:
+                    return True
+                stack[-1][2] = True
+            elif escaped not in {"b", "B", "A", "Z"}:
+                stack[-1][2] = False
+            if quant_multi is not None:
+                stack[-1][0] = True
             continue
         if ch == "[":
-            in_class = True
-            j = i + 1
-            if j < n and pattern[j] == "^":
-                j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            i = j
-            last_was_group = False
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            while i < n and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" and i + 1 < n else 1
+            if i < n:
+                i += 1
+            quant_multi, is_unbounded, i = _sweep_quantifier_info(pattern, i)
+            if is_unbounded:
+                if stack[-1][2]:
+                    return True
+                stack[-1][2] = True
+            else:
+                stack[-1][2] = False
+            if quant_multi is not None:
+                stack[-1][0] = True
             continue
         if ch == "(":
-            stack.append({"has_quant": False, "has_alt": False})
+            stack.append([False, False, False])
             i += 1
             if i < n and pattern[i] == "?":
                 i += 1
-            last_was_group = False
-            continue
-        if ch == ")":
-            if not stack:
-                return True
-            prev_group = stack.pop()
-            if stack:
-                if prev_group["has_quant"]:
-                    stack[-1]["has_quant"] = True
-                if prev_group["has_alt"]:
-                    stack[-1]["has_alt"] = True
-            last_was_group = True
-            i += 1
             continue
         if ch == "|":
-            if stack:
-                stack[-1]["has_alt"] = True
-            last_was_group = False
+            stack[-1][1] = True
+            stack[-1][2] = False
             i += 1
             continue
-        quant_multi: bool | None = None
-        if ch in {"*", "+"}:
-            quant_multi = True
+        if ch == ")":
+            if len(stack) <= 1:
+                return True
+            inner_quant, inner_alt, _ = stack.pop()
             i += 1
-        elif ch == "?":
-            quant_multi = False
-            i += 1
-        elif ch == "{":
-            bm = _BRACE_QUANT_RE.match(pattern, i)
-            if bm is not None:
-                min_rep = int(bm.group(1))
-                max_str = bm.group(2)
-                quant_multi = (max_str is not None and (max_str == "" or int(max_str) > 1)) or (
-                    max_str is None and min_rep > 1
-                )
-                i = bm.end()
-        if quant_multi is not None:
-            if i < n and pattern[i] in {"?", "+"}:
-                i += 1
-            if last_was_group and prev_group is not None:
-                if quant_multi and (prev_group["has_quant"] or prev_group["has_alt"]):
-                    return True
-            if stack:
-                stack[-1]["has_quant"] = True
-            last_was_group = False
+            outer_multi, outer_unbounded, i = _sweep_quantifier_info(pattern, i)
+            if outer_multi and (inner_quant or inner_alt):
+                return True
+            if outer_unbounded and stack[-1][2]:
+                return True
+            stack[-1][2] = outer_unbounded
+            if inner_quant or outer_multi is not None:
+                stack[-1][0] = True
+            if inner_alt:
+                stack[-1][1] = True
             continue
-        last_was_group = False
         i += 1
-    return bool(stack)
+        quant_multi, is_unbounded, i = _sweep_quantifier_info(pattern, i)
+        if is_unbounded:
+            if stack[-1][2]:
+                return True
+            stack[-1][2] = True
+        elif ch not in {"^", "$"}:
+            stack[-1][2] = False
+        if quant_multi is not None:
+            stack[-1][0] = True
+    return len(stack) > 1
 
 
 def validate_custom_pattern(pattern: str, *, allow_ast_grep: bool = True) -> tuple[str, bool]:

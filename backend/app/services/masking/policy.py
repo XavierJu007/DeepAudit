@@ -15,54 +15,59 @@ _MAX_TERM_LEN = 128
 _MAX_PATTERN_LEN = 200
 
 
-def _quantifier_info(pattern: str, pos: int) -> tuple[bool, bool, int]:
-    """Return (can_repeat, is_unbounded, next_pos) for a quantifier starting at pos."""
+def _quantifier_info(pattern: str, pos: int) -> tuple[bool, bool, bool, int]:
+    """Return (can_repeat, can_vary_or_repeat, is_unbounded, next_pos) for a quantifier at pos."""
     n = len(pattern)
     if pos >= n:
-        return False, False, pos
+        return False, False, False, pos
     ch = pattern[pos]
     if ch in {"+", "*"}:
         end = pos + 1
-        if end < n and pattern[end] == "?":
+        if end < n and pattern[end] in {"?", "+"}:
             end += 1
-        return True, True, end
+        return True, True, True, end
     if ch == "?":
         end = pos + 1
-        if end < n and pattern[end] == "?":
+        if end < n and pattern[end] in {"?", "+"}:
             end += 1
-        return False, False, end
+        return False, True, False, end
     if ch != "{":
-        return False, False, pos
+        return False, False, False, pos
     close = pattern.find("}", pos + 1)
     if close == -1:
-        return False, False, pos
+        return False, False, False, pos
     body = pattern[pos + 1 : close]
     if "," not in body:
-        if not body.isdigit():
-            return False, False, pos
+        if not (body.isascii() and body.isdigit()):
+            return False, False, False, pos
         end = close + 1
-        if end < n and pattern[end] == "?":
+        if end < n and pattern[end] in {"?", "+"}:
             end += 1
-        return int(body) > 1, False, end
+        can_rep = int(body) > 1
+        return can_rep, can_rep, False, end
     parts = body.split(",", 1)
-    if not (parts[0] == "" or parts[0].isdigit()):
-        return False, False, pos
+    if not (parts[0] == "" or (parts[0].isascii() and parts[0].isdigit())):
+        return False, False, False, pos
     if parts[1] == "":
         end = close + 1
-        if end < n and pattern[end] == "?":
+        if end < n and pattern[end] in {"?", "+"}:
             end += 1
-        return True, True, end
-    if not parts[1].isdigit():
-        return False, False, pos
+        return True, True, True, end
+    if not (parts[1].isascii() and parts[1].isdigit()):
+        return False, False, False, pos
     end = close + 1
-    if end < n and pattern[end] == "?":
+    if end < n and pattern[end] in {"?", "+"}:
         end += 1
-    return int(parts[1]) > 1, False, end
+    min_rep = int(parts[0]) if parts[0] else 0
+    max_rep = int(parts[1])
+    can_rep = max_rep > 1
+    can_vary_or_rep = can_rep or min_rep != max_rep
+    return can_rep, can_vary_or_rep, False, end
 
 
 def _has_nested_quantifier(pattern: str) -> bool:
-    """Reject nested repeating quantifiers, quantified alternations, and adjacent unbounded quantifiers."""
-    # Each frame tracks [has_repeat, has_alternation, prev_atom_unbounded].
+    """Reject nested/ambiguous quantifiers, quantified alternations, and adjacent unbounded quantifiers."""
+    # Each frame tracks [has_inner_ambig, has_alternation, prev_atom_unbounded].
     stack: list[list[bool]] = [[False, False, False]]
     i = 0
     n = len(pattern)
@@ -71,14 +76,14 @@ def _has_nested_quantifier(pattern: str) -> bool:
         if ch == "\\":
             escaped = pattern[i + 1] if i + 1 < n else ""
             i += 2
-            can_rep, is_unbounded, i = _quantifier_info(pattern, i)
+            _, can_vary, is_unbounded, i = _quantifier_info(pattern, i)
             if is_unbounded:
                 if stack[-1][2]:
                     return True
                 stack[-1][2] = True
             elif escaped not in {"b", "B", "A", "Z"}:
                 stack[-1][2] = False
-            if can_rep:
+            if can_vary:
                 stack[-1][0] = True
             continue
         if ch == "[":
@@ -91,14 +96,14 @@ def _has_nested_quantifier(pattern: str) -> bool:
                 i += 2 if pattern[i] == "\\" else 1
             if i < n:
                 i += 1
-            can_rep, is_unbounded, i = _quantifier_info(pattern, i)
+            _, can_vary, is_unbounded, i = _quantifier_info(pattern, i)
             if is_unbounded:
                 if stack[-1][2]:
                     return True
                 stack[-1][2] = True
             else:
                 stack[-1][2] = False
-            if can_rep:
+            if can_vary:
                 stack[-1][0] = True
             continue
         if ch == "(":
@@ -126,30 +131,30 @@ def _has_nested_quantifier(pattern: str) -> bool:
             continue
         if ch == ")":
             if len(stack) > 1:
-                inner_rep, inner_alt, _ = stack.pop()
+                inner_ambig, inner_alt, _ = stack.pop()
             else:
-                inner_rep, inner_alt = False, False
+                inner_ambig, inner_alt = False, False
             i += 1
-            outer_rep, outer_unbounded, i = _quantifier_info(pattern, i)
-            if (inner_rep or inner_alt) and outer_rep:
+            outer_rep, outer_vary, outer_unbounded, i = _quantifier_info(pattern, i)
+            if (inner_ambig or inner_alt) and outer_rep:
                 return True
             if outer_unbounded and stack[-1][2]:
                 return True
             stack[-1][2] = outer_unbounded
-            if inner_rep or outer_rep:
+            if inner_ambig or outer_vary:
                 stack[-1][0] = True
             if inner_alt:
                 stack[-1][1] = True
             continue
         i += 1
-        can_rep, is_unbounded, i = _quantifier_info(pattern, i)
+        _, can_vary, is_unbounded, i = _quantifier_info(pattern, i)
         if is_unbounded:
             if stack[-1][2]:
                 return True
             stack[-1][2] = True
         elif ch not in {"^", "$"}:
             stack[-1][2] = False
-        if can_rep:
+        if can_vary:
             stack[-1][0] = True
     return False
 

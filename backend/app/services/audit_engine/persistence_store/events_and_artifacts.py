@@ -580,6 +580,46 @@ def _partition_report_findings(
     return active, suppressed, rejected, by_domain
 
 
+def _redact_report_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    return redact_secrets(str(value))
+
+
+def _redact_evidence_step(step: Any) -> Any:
+    if not isinstance(step, dict):
+        return redact_secrets(step) if isinstance(step, str) else redact_log_value(step)
+    cleaned: dict[str, Any] = {}
+    for key, val in step.items():
+        if key in {"explanation", "code_snippet"}:
+            cleaned[key] = None if val is None else redact_secrets(str(val))
+        elif isinstance(val, str):
+            cleaned[key] = redact_secrets(val)
+        elif isinstance(val, (dict, list)):
+            cleaned[key] = redact_log_value(val)
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def _redact_evidence_chain(chain: Any) -> Any:
+    if not chain:
+        return []
+    if isinstance(chain, list):
+        return [_redact_evidence_step(step) for step in chain]
+    if isinstance(chain, str):
+        return redact_secrets(chain)
+    return redact_log_value(chain)
+
+
+def _redact_attack_preconditions(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return redact_secrets(value)
+    return redact_log_value(value)
+
+
 def build_json_report(
     task: AgentTask, project_name: str, findings: list[AgentFinding]
 ) -> dict[str, Any]:
@@ -633,7 +673,7 @@ def build_json_report(
         "report_metadata": {
             "task_id": task.id,
             "project_id": task.project_id,
-            "project_name": project_name,
+            "project_name": redact_secrets(str(project_name)),
             "engine_version": task.engine_version or "v1",
             "engine_mode": task.engine_mode or "standard",
             "audit_profile": task.audit_profile or "standard",
@@ -680,16 +720,16 @@ def build_json_report(
         "findings": [
             {
                 "id": f.id,
-                "title": f.title,
+                "title": _redact_report_text(f.title),
                 "severity": f.severity,
                 "original_severity": f.original_severity,
                 "vulnerability_type": f.vulnerability_type,
                 "cwe_id": f.cwe_id,
-                "description": f.description,
+                "description": _redact_report_text(f.description),
                 "file_path": f.file_path,
                 "line_start": f.line_start,
                 "line_end": f.line_end,
-                "code_snippet": f.code_snippet,
+                "code_snippet": _redact_report_text(f.code_snippet),
                 "status": f.status,
                 "is_verified": bool(f.is_verified),
                 "verification_tier": f.verification_tier,
@@ -698,18 +738,18 @@ def build_json_report(
                 "hard_gate_passed": f.hard_gate_passed,
                 "critic_verdict": f.critic_verdict,
                 "critic_confidence": f.critic_confidence,
-                "critic_reasoning": f.critic_reasoning,
-                "evidence_chain": f.evidence_chain or [],
-                "attack_preconditions": f.attack_preconditions,
-                "suggestion": f.suggestion,
-                "fix_code": f.fix_code,
+                "critic_reasoning": _redact_report_text(f.critic_reasoning),
+                "evidence_chain": _redact_evidence_chain(f.evidence_chain),
+                "attack_preconditions": _redact_attack_preconditions(f.attack_preconditions),
+                "suggestion": _redact_report_text(f.suggestion),
+                "fix_code": _redact_report_text(f.fix_code),
                 "issue_domain": _ps_attr('normalize_issue_domain', normalize_issue_domain)(
                     (f.finding_metadata or {}).get("issue_domain")
                     if isinstance(f.finding_metadata, dict)
                     else None
                 ),
                 "domain_metrics": (
-                    f.finding_metadata.get("domain_metrics")
+                    redact_log_value(f.finding_metadata.get("domain_metrics"))
                     if isinstance(f.finding_metadata, dict)
                     and isinstance(f.finding_metadata.get("domain_metrics"), dict)
                     else None
@@ -745,8 +785,9 @@ def build_markdown_report(
     plan = raw_plan if isinstance(raw_plan, dict) else {}
     audit_domain = _ps_attr('normalize_audit_domain', normalize_audit_domain)(plan.get("audit_domain"))
     zh_title, en_title = _DOMAIN_REPORT_TITLES.get(audit_domain, _DOMAIN_REPORT_TITLES["security"])
+    safe_project_name = redact_secrets(str(project_name))
     lines = [
-        f"# ShadowLens {t(zh_title, en_title)} — {project_name}",
+        f"# ShadowLens {t(zh_title, en_title)} — {safe_project_name}",
         "",
         f"- **{t('任务 ID', 'Task ID')}**: `{task.id}`",
         f"- **{t('引擎版本', 'Engine Version')}**: `{task.engine_version or 'v1'}` ({task.engine_mode or 'standard'} / {scope})",
@@ -777,7 +818,7 @@ def build_markdown_report(
         f"- **{t('覆盖率', 'Coverage')}**: {t('切片', 'Slices')} `{task.slices_completed or 0}/{task.slices_total or 0}` | {t('SAST 信号', 'SAST Signals')} `{task.signals_triaged or 0}/{task.signals_total or 0}`",
     ]
     if commit_sha:
-        lines.append(f"- **{t('提交 SHA', 'Commit SHA')}**: `{commit_sha}`")
+        lines.append(f"- **{t('提交 SHA', 'Commit SHA')}**: `{redact_secrets(str(commit_sha))}`")
     if isinstance(provenance, dict) and provenance:
         safe_prov = redact_log_value(provenance)
         lines.append(
@@ -816,10 +857,10 @@ def build_markdown_report(
             loc = f"{f.file_path}:{span}"
         else:
             loc = f.file_path or "N/A"
-        f_title = localized_finding_attr(f, "title", locale) or f.title
-        f_description = localized_finding_attr(f, "description", locale)
-        f_reasoning = localized_finding_attr(f, "critic_reasoning", locale)
-        f_suggestion = localized_finding_attr(f, "suggestion", locale)
+        f_title = _redact_report_text(localized_finding_attr(f, "title", locale) or f.title) or ""
+        f_description = _redact_report_text(localized_finding_attr(f, "description", locale))
+        f_reasoning = _redact_report_text(localized_finding_attr(f, "critic_reasoning", locale))
+        f_suggestion = _redact_report_text(localized_finding_attr(f, "suggestion", locale))
         chain = localized_finding_attr(f, "evidence_chain", locale) or []
         lines.extend(
             [
@@ -899,18 +940,22 @@ def build_markdown_report(
             lines.append(f"**{t('跨文件证据链', 'Cross-File Evidence Chain')}**:")
             lines.append("")
             for step in chain:
+                if not isinstance(step, dict):
+                    lines.append(f"- {redact_secrets(str(step))}")
+                    continue
                 step_num = step.get("step", "")
                 role = step.get("role", "propagator")
                 spath = step.get("file_path", "")
                 sline = step.get("line_start", "")
-                sym = f" `{step['symbol']}`" if step.get("symbol") else ""
-                expl = step.get("explanation", "")
+                raw_sym = step.get("symbol")
+                sym = f" `{redact_secrets(str(raw_sym))}`" if raw_sym else ""
+                expl = _redact_report_text(step.get("explanation")) or ""
                 lines.append(f"{step_num}. **[{role}]** `{spath}:{sline}`{sym} — {expl}")
                 if step.get("code_snippet"):
-                    lines.extend(["```", str(step["code_snippet"]), "```"])
+                    lines.extend(["```", redact_secrets(str(step["code_snippet"])), "```"])
             lines.append("")
         elif f.code_snippet:
-            lines.extend(["```", f.code_snippet, "```", ""])
+            lines.extend(["```", redact_secrets(str(f.code_snippet)), "```", ""])
         if f_suggestion:
             lines.extend([f"**{t('修复建议', 'Remediation')}**: {f_suggestion}", ""])
         if f.fix_code:
