@@ -1,0 +1,14 @@
+{
+  "case_id": "gql_apollo_safe_auth_control",
+  "kind": "negative_control",
+  "language": "graphql",
+  "framework": "apollo-server",
+  "category": "graphql_hardened_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "src/resolvers.ts:updateItemName",
+  "sink_hint": "src/repositories/itemRepo.ts:pool.query",
+  "description": "Hardened Apollo GraphQL server enforcing authentication and role checks on mutations, parameterized PostgreSQL queries, query depth limiting, and development-only introspection."
+}

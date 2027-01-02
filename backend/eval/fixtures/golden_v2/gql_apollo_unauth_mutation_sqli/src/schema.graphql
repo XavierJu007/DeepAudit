@@ -1,0 +1,21 @@
+type Account {
+  id: ID!
+  email: String!
+  status: String!
+}
+
+type OrderNote {
+  id: ID!
+  accountId: ID!
+  note: String!
+}
+
+type Query {
+  health: String!
+  searchOrderNotes(term: String!): [OrderNote!]!
+}
+
+type Mutation {
+  deleteAccount(accountId: ID!): Boolean!
+  updateOrderNote(orderId: ID!, note: String!): Boolean!
+}

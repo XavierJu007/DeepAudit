@@ -1,0 +1,14 @@
+{
+  "case_id": "ws_socketio_eval_rce_chain",
+  "kind": "true_positive",
+  "language": "typescript",
+  "framework": "socket.io",
+  "category": "code_injection",
+  "expected_cwes": ["CWE-94", "CWE-95"],
+  "expected_rule_prefixes": ["ast-", "sem-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "src/handlers/formulaHandler.ts:handleFormulaEvaluate",
+  "sink_hint": "src/services/sandboxRunner.ts:vm.runInNewContext",
+  "description": "Socket.IO event listener forwards untrusted client formula payloads through an evaluator service into node:vm runInNewContext and eval, enabling arbitrary code execution."
+}

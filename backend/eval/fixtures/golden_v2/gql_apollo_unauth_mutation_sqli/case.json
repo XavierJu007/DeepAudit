@@ -1,0 +1,14 @@
+{
+  "case_id": "gql_apollo_unauth_mutation_sqli",
+  "kind": "true_positive",
+  "language": "graphql",
+  "framework": "apollo-server",
+  "category": "graphql_injection_and_authz",
+  "expected_cwes": ["CWE-89", "CWE-306"],
+  "expected_rule_prefixes": ["ast-", "sem-", "v34-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "src/resolvers.ts:deleteAccount",
+  "sink_hint": "src/resolvers.ts:pool.query",
+  "description": "Apollo GraphQL server exposing unauthenticated mutations without query depth limiting and interpolating resolver arguments directly into PostgreSQL SQL statements across schema, server, resolver, and repository layers."
+}

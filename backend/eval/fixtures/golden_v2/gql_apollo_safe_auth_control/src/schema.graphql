@@ -1,0 +1,15 @@
+directive @auth on FIELD_DEFINITION
+
+type Item {
+  id: ID!
+  name: String!
+}
+
+type Query {
+  health: String!
+  getItem(id: ID!): Item @auth
+}
+
+type Mutation {
+  updateItemName(id: ID!, name: String!): Item @auth
+}

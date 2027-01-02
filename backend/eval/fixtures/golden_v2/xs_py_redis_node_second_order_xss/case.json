@@ -1,0 +1,14 @@
+{
+  "case_id": "xs_py_redis_node_second_order_xss",
+  "kind": "true_positive",
+  "language": "polyglot",
+  "framework": "fastapi-redis-express",
+  "category": "second_order_xss",
+  "expected_cwes": ["CWE-79"],
+  "expected_rule_prefixes": ["ast-", "sem-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "app/main.py:update_featured_banner",
+  "sink_hint": "src/server.ts:banner_innerHTML",
+  "description": "FastAPI service persists user-supplied banner HTML to Redis key banner:featured_html, and an Express service reads the same Redis key and renders it unescaped into HTML and innerHTML."
+}
