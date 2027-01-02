@@ -260,7 +260,7 @@ def compute_task_diff(
         current_total += 1
         bucket = baseline_buckets.get(item["fingerprint"])
         matched_baseline = bool(bucket)
-        if matched_baseline:
+        if bucket:
             bucket.popleft()
         if item["fingerprint"] in suppressed_set:
             suppressed_findings.append(item)

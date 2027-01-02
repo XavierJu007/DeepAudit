@@ -4,6 +4,7 @@
 
 import json
 import logging
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -270,7 +271,7 @@ Please provide specific refactoring suggestions and code examples."""
 
 # ==================== 系统审计规则集 ====================
 
-SYSTEM_RULE_SETS = [
+SYSTEM_RULE_SETS: list[dict[str, Any]] = [
     {
         "name": "OWASP Top 10",
         "description": "基于 OWASP Top 10 2021 的安全审计规则集",

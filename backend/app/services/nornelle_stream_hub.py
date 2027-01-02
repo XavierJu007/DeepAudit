@@ -866,11 +866,14 @@ class NornelleStreamASGIApp:
                     err_envelope["project_id"] = project_id
                 await _enqueue(err_envelope)
 
+            async def _receive_once() -> dict[str, Any]:
+                return await receive()
+
             while True:
                 if writer_failed.is_set():
                     disconnected = True
                     break
-                recv_task = asyncio.create_task(receive())
+                recv_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_receive_once())
                 fail_task = asyncio.create_task(writer_failed.wait())
                 try:
                     done, pending = await asyncio.wait(
@@ -966,13 +969,13 @@ class NornelleStreamASGIApp:
                             }
                         )
         finally:
-            pending: list[asyncio.Task[Any]] = list(in_flight)
+            cleanup_tasks: list[asyncio.Task[Any]] = list(in_flight)
             if writer_task is not None and not writer_task.done():
-                pending.append(writer_task)
-            for task in pending:
+                cleanup_tasks.append(writer_task)
+            for task in cleanup_tasks:
                 task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            if cleanup_tasks:
+                await asyncio.gather(*cleanup_tasks, return_exceptions=True)
             nornelle_stream_hub.unregister_session(session.session_id)
 
     def _is_valid_content_type(self, raw_content_type: str | None) -> bool:
@@ -1114,6 +1117,7 @@ class NornelleStreamASGIApp:
         )
 
         req_data = {**raw_payload, "project_id": project_id}
+        req_model: ReverseSliceRequestModel | DiffConeRequestModel
         try:
             if kind == "reverse_slice_request":
                 req_model = ReverseSliceRequestModel.model_validate(req_data)
@@ -1133,7 +1137,7 @@ class NornelleStreamASGIApp:
                 project, _ = await require_project_permission(
                     db, project_id, user, ProjectPermission.VIEW
                 )
-                if kind == "reverse_slice_request":
+                if isinstance(req_model, ReverseSliceRequestModel):
                     result, cache_hit = await compute_project_reverse_slice_with_meta(
                         db, project, user, req_model, source="shadowlens_stream"
                     )

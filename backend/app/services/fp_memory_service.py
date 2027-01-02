@@ -109,26 +109,26 @@ async def annotate_findings_with_fp_memory(
     )
     annotations: dict[str, dict[str, Any]] = {}
     for fid, fp in fp_by_finding_id.items():
-        review = active_by_fp.get(fp)
-        if review is None:
+        active_review = active_by_fp.get(fp)
+        if active_review is None:
             continue
-        if clean_current_hash and review.reviewed_tree_hash:
-            code_changed = clean_current_hash != review.reviewed_tree_hash
+        if clean_current_hash and active_review.reviewed_tree_hash:
+            code_changed = clean_current_hash != active_review.reviewed_tree_hash
         else:
             code_changed = True
-        expires_at = _as_utc(review.memory_expires_at)
-        created_at = _as_utc(review.created_at)
+        expires_at = _as_utc(active_review.memory_expires_at)
+        created_at = _as_utc(active_review.created_at)
         annotations[fid] = {
             "historical_review": {
-                "review_id": review.id,
-                "finding_kind": review.finding_kind,
-                "finding_id": review.finding_id,
-                "task_id": review.task_id,
-                "to_status": review.to_status,
-                "note": review.note,
-                "reviewer_id": review.reviewer_id,
+                "review_id": active_review.id,
+                "finding_kind": active_review.finding_kind,
+                "finding_id": active_review.finding_id,
+                "task_id": active_review.task_id,
+                "to_status": active_review.to_status,
+                "note": active_review.note,
+                "reviewer_id": active_review.reviewer_id,
                 "finding_fingerprint": fp,
-                "reviewed_tree_hash": review.reviewed_tree_hash,
+                "reviewed_tree_hash": active_review.reviewed_tree_hash,
                 "current_tree_hash": clean_current_hash,
                 "code_changed": code_changed,
                 "memory_expires_at": expires_at.isoformat() if expires_at else None,

@@ -16,15 +16,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 
 from app.utils.git_transport import parse_git_target, ssh_target
 
@@ -132,7 +133,7 @@ def clear_known_hosts() -> bool:
         return False
 
 
-def set_secure_file_permissions(file_path: str):
+def set_secure_file_permissions(file_path: str) -> None:
     """
     设置文件的安全权限（Unix: 0600, Windows: 只有当前用户可读写）
 
@@ -221,7 +222,7 @@ class SSHKeyService:
 
             # 尝试加载私钥（支持多种格式）
             private_key_bytes = private_key.encode("utf-8")
-            private_key_obj = None
+            private_key_obj: PrivateKeyTypes | None = None
 
             # 首先尝试作为OpenSSH格式加载
             try:
@@ -325,7 +326,14 @@ def _ssh_host_options(host: str, port: int, address: str) -> list[str]:
     return ["-o", f"HostName={address}", "-o", f"HostKeyAlias={alias}"]
 
 
-def run_git_remote(args, url, *remote_args, env, timeout, cancel_check=None):
+def run_git_remote(
+    args: Sequence[str],
+    url: str,
+    *remote_args: str,
+    env: Mapping[str, str] | None,
+    timeout: float,
+    cancel_check: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
     # Bind Git's actual transport to a checked IP, retaining the TLS/SSH verification name.
     target = parse_git_target(url)
     addresses = target.addresses()
@@ -389,7 +397,13 @@ def run_git_remote(args, url, *remote_args, env, timeout, cancel_check=None):
                 process.communicate()
 
 
-def run_git_clone(args, *, env, timeout, cancel_check=None):
+def run_git_clone(
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None,
+    timeout: float,
+    cancel_check: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return run_git_remote(
         args[:-2], *args[-2:], env=env, timeout=timeout, cancel_check=cancel_check
     )
@@ -410,20 +424,21 @@ def read_checkout_files(
 ) -> list[CheckoutFile]:
     from app.services.scanner import is_text_file, should_exclude
 
+    patterns = exclude_patterns or []
     files = []
     for root, dirs, names in os.walk(directory):
         relative_dir = Path(root).relative_to(directory)
         dirs[:] = [
             d
             for d in dirs
-            if not should_exclude((relative_dir / d).as_posix() + "/", exclude_patterns)
+            if not should_exclude((relative_dir / d).as_posix() + "/", patterns)
         ]
         for name in names:
             if cancel_check and cancel_check():
                 raise asyncio.CancelledError
             path = Path(root, name)
             relative = (relative_dir / name).as_posix()
-            if not is_text_file(relative) or should_exclude(relative, exclude_patterns):
+            if not is_text_file(relative) or should_exclude(relative, patterns):
                 continue
             try:
                 metadata = path.lstat()
@@ -440,7 +455,7 @@ def read_checkout_files(
 
 
 @contextmanager
-def ssh_key_environment(private_key: str):
+def ssh_key_environment(private_key: str) -> Iterator[dict[str, str]]:
     with tempfile.TemporaryDirectory(prefix="deepaudit_ssh_") as temp_dir:
         key_file = Path(temp_dir) / "id_rsa"
         key_file.write_text(private_key, encoding="utf-8")
@@ -484,10 +499,10 @@ class GitSSHOperations:
         repo_url: str,
         private_key: str,
         target_dir: str,
-        branch: str = None,
+        branch: str | None = None,
         *,
         cancel_check: Callable[[], bool] | None = None,
-    ) -> dict[str, any]:
+    ) -> dict[str, Any]:
         """
         使用SSH密钥克隆Git仓库
 
@@ -538,10 +553,10 @@ class GitSSHOperations:
         repo_url: str,
         private_key: str,
         branch: str = "main",
-        exclude_patterns: list[str] = None,
+        exclude_patterns: list[str] | None = None,
         *,
-        max_file_size=None,
-        cancel_check=None,
+        max_file_size: int | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> list[CheckoutFile]:
         """
         通过SSH克隆仓库并获取文件列表
@@ -584,7 +599,7 @@ class GitSSHOperations:
                 shutil.rmtree(temp_clone_dir, ignore_errors=True)
 
     @staticmethod
-    def test_ssh_key(repo_url: str, private_key: str) -> dict[str, any]:
+    def test_ssh_key(repo_url: str, private_key: str) -> dict[str, Any]:
         """
         测试SSH密钥是否有效
 

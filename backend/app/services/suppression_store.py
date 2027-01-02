@@ -9,6 +9,7 @@ import re
 import tempfile
 import threading
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,7 +65,7 @@ def _store_path(project_id: str) -> Path:
 
 
 @contextmanager
-def _project_lock(path: Path, *, shared: bool = False):
+def _project_lock(path: Path, *, shared: bool = False) -> Iterator[None]:
     key = str(path).casefold()
     with _LOCKS_GUARD:
         entry = _PROJECT_LOCKS.get(key)

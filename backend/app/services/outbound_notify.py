@@ -610,8 +610,10 @@ def set_automation_domain(
     with _STORE_LOCK:
         path = _sidecar_path(_automation_meta_dir(), project_id)
         data = _read_json_file(path, {"webhooks": {}, "schedules": {}})
-        webhooks = data.get("webhooks") if isinstance(data.get("webhooks"), dict) else {}
-        schedules = data.get("schedules") if isinstance(data.get("schedules"), dict) else {}
+        raw_webhooks = data.get("webhooks")
+        raw_schedules = data.get("schedules")
+        webhooks = raw_webhooks if isinstance(raw_webhooks, dict) else {}
+        schedules = raw_schedules if isinstance(raw_schedules, dict) else {}
         next_data: dict[str, dict[str, Any]] = {"webhooks": dict(webhooks), "schedules": dict(schedules)}
         next_data[valid_kind][safe_item_id] = {"audit_domain": resolved}
         _atomic_write_json(path, next_data)
@@ -630,8 +632,10 @@ def delete_automation_domain(
         if not path.is_file():
             return
         data = _read_json_file(path, {"webhooks": {}, "schedules": {}})
-        webhooks = data.get("webhooks") if isinstance(data.get("webhooks"), dict) else {}
-        schedules = data.get("schedules") if isinstance(data.get("schedules"), dict) else {}
+        raw_webhooks = data.get("webhooks")
+        raw_schedules = data.get("schedules")
+        webhooks = raw_webhooks if isinstance(raw_webhooks, dict) else {}
+        schedules = raw_schedules if isinstance(raw_schedules, dict) else {}
         next_data: dict[str, dict[str, Any]] = {"webhooks": dict(webhooks), "schedules": dict(schedules)}
         if item_id not in next_data[valid_kind]:
             return

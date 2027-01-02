@@ -8,10 +8,11 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO, Any, BinaryIO
 
 from app.core.config import settings
 from app.services.code_stats import _invalidate_cached_code_stats
@@ -69,7 +70,7 @@ def zip_id_aliases_existing_files(project_id: str) -> bool:
 
 
 @contextmanager
-def _atomic_file(path: Path, mode: str):
+def _atomic_file(path: Path, mode: str) -> Iterator[IO[Any]]:
     # 替换目录项，避免写入旧文件或符号链接的目标。
     tmp = tempfile.NamedTemporaryFile(mode=mode, dir=path.parent, delete=False)
     try:
@@ -144,7 +145,7 @@ async def load_project_zip(project_id: str, owner_id: str | None = None) -> str 
 
 
 @asynccontextmanager
-async def open_project_zip(project_id: str, owner_id: str):
+async def open_project_zip(project_id: str, owner_id: str) -> AsyncIterator[BinaryIO]:
     """Keep the verified inode open if a project is deleted and its ID reused."""
     if not owner_id or not is_valid_project_id(project_id):
         raise FileNotFoundError("项目没有已存储的 ZIP 文件")
@@ -185,7 +186,7 @@ async def get_project_zip_meta(project_id: str, owner_id: str | None = None) -> 
 
 
 @contextmanager
-def stage_project_zip_deletions(project_ids: Iterable[str]):
+def stage_project_zip_deletions(project_ids: Iterable[str]) -> Iterator[None]:
     """Unlink attachments from their IDs under the DB row lock and restore on rollback."""
     staged_project_ids: list[str] = []
     with ExitStack() as cleanup, ExitStack() as rollback:

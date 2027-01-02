@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from docker.errors import DockerException, ImageNotFound, NotFound
 
@@ -609,7 +609,7 @@ def export_diagnostic_bundle() -> dict[str, Any]:
         "platform": f"{platform.system()} {platform.machine()}".strip(),
         **health,
     }
-    return redact_log_value(bundle)
+    return cast(dict[str, Any], redact_log_value(bundle))
 
 
 def purge_analysis_cache(project_id: str | None = None) -> dict[str, Any]:

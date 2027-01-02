@@ -124,7 +124,8 @@ def parse_pr_webhook_payload(
             return None
         raw_sha = head.get("sha")
         head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
-        repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else {}
+        raw_repo = payload.get("repository")
+        repo: dict[str, Any] = raw_repo if isinstance(raw_repo, dict) else {}
         repo_full_name = repo.get("full_name") if isinstance(repo.get("full_name"), str) else None
         repo_url = repo.get("html_url") if isinstance(repo.get("html_url"), str) else None
         return ParsedPREvent(
@@ -159,7 +160,8 @@ def parse_pr_webhook_payload(
         last_commit = attrs.get("last_commit")
         raw_sha = last_commit.get("id") if isinstance(last_commit, dict) else None
         head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
-        project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+        raw_project = payload.get("project")
+        project: dict[str, Any] = raw_project if isinstance(raw_project, dict) else {}
         repo_full_name = (
             project.get("path_with_namespace")
             if isinstance(project.get("path_with_namespace"), str)

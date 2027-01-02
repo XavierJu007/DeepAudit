@@ -5,10 +5,12 @@ import os
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import and_, delete, func, select
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.agent_task import (
     AgentCheckpoint,
@@ -49,7 +51,7 @@ def _thresholds(
     }
 
 
-def _audit_task_filter(now: datetime, task_days: int):
+def _audit_task_filter(now: datetime, task_days: int) -> ColumnElement[bool]:
     cutoff = now - timedelta(days=task_days)
     return and_(
         AuditTask.status.in_(TERMINAL_TASK_STATUSES),
@@ -57,7 +59,7 @@ def _audit_task_filter(now: datetime, task_days: int):
     )
 
 
-def _agent_task_filter(now: datetime, task_days: int):
+def _agent_task_filter(now: datetime, task_days: int) -> ColumnElement[bool]:
     cutoff = now - timedelta(days=task_days)
     return and_(
         AgentTask.status.in_(TERMINAL_TASK_STATUSES),
@@ -65,7 +67,7 @@ def _agent_task_filter(now: datetime, task_days: int):
     )
 
 
-def _project_filter(now: datetime, recycle_bin_days: int):
+def _project_filter(now: datetime, recycle_bin_days: int) -> ColumnElement[bool]:
     cutoff = now - timedelta(days=recycle_bin_days)
     return and_(
         Project.is_active.is_(False),
@@ -73,7 +75,7 @@ def _project_filter(now: datetime, recycle_bin_days: int):
     )
 
 
-def _audit_log_filter(now: datetime, audit_log_days: int):
+def _audit_log_filter(now: datetime, audit_log_days: int) -> ColumnElement[bool]:
     cutoff = now - timedelta(days=audit_log_days)
     return SecurityAuditLog.created_at < cutoff
 
@@ -335,7 +337,7 @@ async def execute_retention(
         log_result = await db.execute(
             delete(SecurityAuditLog).where(_audit_log_filter(now, audit_log_days))
         )
-        deleted_audit_logs = int(log_result.rowcount or 0)
+        deleted_audit_logs = int(cast(CursorResult[Any], log_result).rowcount or 0)
 
     deleted = {
         "audit_tasks": len(audit_task_ids),

@@ -690,12 +690,12 @@ def _extract_python_facts(rel_posix: str, text: str) -> _FileImportRecord | None
                 mod, orig_sym = symbol_aliases[func.id]
                 record_call(mod, orig_sym, node.lineno)
         elif isinstance(func, ast.Attribute):
-            resolved_mod, orig_sym = _resolve_python_call_root(
+            resolved_mod, root_sym = _resolve_python_call_root(
                 func.value, module_aliases, symbol_aliases, instance_aliases
             )
             if resolved_mod:
-                if orig_sym:
-                    record_call(resolved_mod, orig_sym, node.lineno)
+                if root_sym:
+                    record_call(resolved_mod, root_sym, node.lineno)
                 record_call(resolved_mod, func.attr, node.lineno)
 
     return _FileImportRecord(
