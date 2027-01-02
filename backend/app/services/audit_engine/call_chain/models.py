@@ -5,9 +5,12 @@ from __future__ import annotations
 import posixpath
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..blackboard.models import FunctionSummary
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 EdgeKind = Literal[
     "direct",
@@ -930,3 +933,51 @@ def _extract_guards_from_lines(
                 }
             )
     return guards
+
+
+class _CallSupergraphHostMixin:
+    """Typing-only host contract satisfied by ``CallSupergraph``."""
+
+    if TYPE_CHECKING:
+        repo_root: Path
+        symbols: dict[str, _SymbolNode]
+        by_file: dict[str, list[str]]
+        by_name: dict[str, list[str]]
+        classes_by_name: dict[str, list[str]]
+        methods_by_class: dict[str, dict[str, list[str]]]
+        class_impls: dict[str, list[str]]
+        imports_by_file: dict[
+            str, list[tuple[str | None, str | None, str | None, str | None]]
+        ]
+        out_edges: dict[str, list[SupergraphEdge]]
+        in_edges: dict[str, list[SupergraphEdge]]
+        _edge_keys: set[tuple[str, str, str]]
+        _file_lines: dict[str, list[str]]
+        _di_field_types: dict[tuple[str, str], list[str]]
+        _route_middleware: dict[str, list[str]]
+        _bridge_guards: dict[str, list[dict[str, Any]]]
+        _bridge_metadata: dict[str, list[dict[str, Any]]]
+        _max_impls_per_interface: int
+        _c_fnptr_targets: dict[str, list[str]]
+        _c_fnptr_var_targets: dict[tuple[str, str], list[str]]
+        _cs_namespaces: dict[str, str]
+
+        def _add_edge(self, edge: SupergraphEdge) -> bool: ...
+
+        def _upgrade_or_add_edge(
+            self,
+            src_id: str,
+            dst_id: str,
+            edge_kind: EdgeKind,
+            line: int,
+            confidence: float = 0.88,
+            detail: str = "",
+        ) -> bool: ...
+
+        def _read_lines(self, rel_path: str) -> list[str]: ...
+
+        def _symbol_source(
+            self, node: _SymbolNode, *, max_lines: int | None = None
+        ) -> tuple[str, int, int]: ...
+
+        def _enclosing_symbol(self, file_path: str, line: int) -> _SymbolNode | None: ...

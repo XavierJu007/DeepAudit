@@ -8,7 +8,28 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from typing import Protocol
+
+    class _PyBridgeGraph(Protocol):
+        symbols: Mapping[str, Any]
+        by_file: Mapping[str, Sequence[str]]
+        classes_by_name: Mapping[str, Sequence[str]]
+        methods_by_class: Mapping[str, Mapping[str, Sequence[str]]]
+        class_impls: Mapping[str, Sequence[str]]
+        imports_by_file: Mapping[
+            str, Sequence[tuple[str | None, str | None, str | None, str | None]]
+        ]
+        _di_field_types: Mapping[tuple[str, str], Sequence[str]]
+
+        def _resolve_type_ids(
+            self, file_path: str, type_name: str, lang_family: str
+        ) -> list[str]: ...
+
+        def _find_preferred_symbol(self, from_file: str, name: str) -> str | None: ...
 
 _GENERIC_UTILITY_NAMES = frozenset(
     {
@@ -268,7 +289,7 @@ def _parse_perm_list(raw_seq: str) -> list[str]:
 
 
 def _resolve_py_symbol(
-    graph: Any,
+    graph: _PyBridgeGraph,
     rel: str,
     expr: str,
     *,
@@ -568,8 +589,8 @@ def _apply_fastapi_and_flask_bridges(
         rlines = file_lines.get(router_file) or []
         dedup_pairs = list(dict.fromkeys(dep_pairs))
         for idx, ltxt in enumerate(rlines, 1):
-            if m := _FASTAPI_ROUTE_DEC_RE.search(ltxt):
-                if m.group(1) == rvar:
+            if route_m := _FASTAPI_ROUTE_DEC_RE.search(ltxt):
+                if route_m.group(1) == rvar:
                     # Find handler def on following lines (may have stacked decorators).
                     encl = None
                     for probe in range(idx + 1, min(len(rlines), idx + 6) + 1):
@@ -589,15 +610,15 @@ def _apply_fastapi_and_flask_bridges(
         target_files.add(def_file)
         if len(target_files) == 1 and fastapi_files:
             target_files.update(fastapi_files)
-        mws = app_http_middlewares.get(app_key, ())
-        deps = app_global_deps.get(app_key, ())
+        app_mws = app_http_middlewares.get(app_key) or ()
+        global_deps = app_global_deps.get(app_key) or ()
         for tf in target_files:
             for sym in syms_by_file.get(tf, ()):
                 if sym.kind not in {"function", "method", "route"}:
                     continue
                 if not (sym.is_entrypoint or sym.kind == "route"):
                     continue
-                for mw_id, label in mws:
+                for mw_id, label in app_mws:
                     if mw_id != sym.symbol_id:
                         graph.add_bridge_edge(
                             sym.symbol_id,
@@ -608,7 +629,7 @@ def _apply_fastapi_and_flask_bridges(
                             detail=label,
                             record_middleware=True,
                         )
-                for dep_file, dep_expr in dict.fromkeys(deps):
+                for dep_file, dep_expr in dict.fromkeys(global_deps):
                     _link_dep_to_endpoint(sym, dep_file, tf, dep_expr, sym.line_start)
 
 
@@ -1114,7 +1135,7 @@ def _apply_django_signals(
                         continue
                     var_expr = m.group(1)
                     var_name = var_expr.rsplit(".", 1)[-1]
-                    models: list[str] = []
+                    models = []
                     if var_name == "self" and caller.parent_name:
                         models.append(caller.parent_name)
                     else:

@@ -180,8 +180,8 @@ def _trace_chains(
     _prop_field_fn = _it_attr('_propagate_field', _propagate_field)
     _san_applies_fn = _it_attr('_sanitizer_applies_to_sink', _sanitizer_applies_to_sink)
     _chain_cls = _it_attr('InterprocTaintChain', InterprocTaintChain)
-    unsan_best: dict[tuple[str, str, str, int], _chain_cls] = {}
-    san_best: dict[tuple[str, str, str, int], _chain_cls] = {}
+    unsan_best: dict[tuple[str, str, str, int], InterprocTaintChain] = {}
+    san_best: dict[tuple[str, str, str, int], InterprocTaintChain] = {}
     hop_limit = max(0, int(max_hops))
     chain_limit = max(0, int(max_chains))
 
@@ -512,7 +512,7 @@ def _trace_chains(
                     )
                 )
 
-    def _sort_key(c: _chain_cls) -> tuple[int, float, int, str, int, str]:
+    def _sort_key(c: InterprocTaintChain) -> tuple[int, float, int, str, int, str]:
         return (
             -_SEVERITY_RANK.get(c.severity, 0),
             -c.confidence,
@@ -691,7 +691,7 @@ def build_interprocedural_taint_report(
                     lang=sym_langs[sid],
                     file_lines=file_lines_cache[sym_rel_paths[sid]],
                     repo_root=resolved_root,
-                    out_targets=out_targets.get(sid, ()),
+                    out_targets=out_targets.get(sid) or [],
                     all_metas=metas,
                     symbols=raw_symbols,
                     all_out_targets=out_targets,

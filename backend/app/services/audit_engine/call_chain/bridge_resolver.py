@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import defaultdict, deque
+from collections.abc import Sequence
 
 from ..call_chain_bridges import (
     apply_cross_service_bridges,
@@ -79,6 +80,7 @@ from .models import (
     _TS_VAR_NEW_RE,
     GENERIC_UTILITY_NAMES,
     SupergraphEdge,
+    _CallSupergraphHostMixin,
     _extract_balanced_call_args,
     _parse_py_bases,
     _split_top_level_commas,
@@ -91,7 +93,7 @@ from .models import (
 )
 
 
-class _BridgeResolverMixin:
+class _BridgeResolverMixin(_CallSupergraphHostMixin):
     """Mixin providing CHA, DI, middleware, event, and bridge edge construction."""
 
     def _build_polymorphic_edges(self, *, max_impls_per_interface: int) -> None:
@@ -458,7 +460,7 @@ class _BridgeResolverMixin:
         unresolved_edges: list[tuple[str, str, str, str | None, int]],
         *,
         max_impls_per_interface: int,
-        resolved_qualified_edges: list[tuple[str, str, str, str, int]] = (),
+        resolved_qualified_edges: Sequence[tuple[str, str, str, str, int]] = (),
     ) -> None:
         _go_bridges_fn = _cc_attr('apply_go_bridges', apply_go_bridges)
         _py_bridges_fn = _cc_attr('apply_python_bridges', apply_python_bridges)
@@ -545,8 +547,8 @@ class _BridgeResolverMixin:
                                 )
                                 if inferred and sym.parent_name in local_classes:
                                     record_field(local_classes[sym.parent_name], fname, inferred)
-                            if m := _PY_VAR_NEW_RE.match(bline):
-                                vname, ann, ctor = m.groups()
+                            if var_m := _PY_VAR_NEW_RE.match(bline):
+                                vname, ann, ctor = var_m.groups()
                                 if ann:
                                     record_var(sid, vname, ann)
                                 if ctor:
@@ -644,8 +646,8 @@ class _BridgeResolverMixin:
                         if open_idx >= 0:
                             sig_params = _extract_balanced_call_args(sym.signature, open_idx)
                             for part in _split_top_level_commas(sig_params):
-                                if m := _RUST_PARAM_RE.match(part):
-                                    pname, raw_t = m.groups()
+                                if rust_pm := _RUST_PARAM_RE.match(part):
+                                    pname, raw_t = rust_pm.groups()
                                     if pname != "self":
                                         record_var(sid, pname, _strip_rust_type(raw_t))
                         body_lines = lines[
@@ -800,7 +802,7 @@ class _BridgeResolverMixin:
                         csym = self.symbols[ctor_id]
                         cleaned_csig = _CS_ATTR_STRIP_RE.sub("", csym.signature)
                         if paren := re.search(r"\((.*)\)", cleaned_csig, re.S):
-                            param_types: dict[str, str] = {}
+                            param_types = {}
                             for part in _split_top_level_commas(paren.group(1)):
                                 toks = part.split("=", 1)[0].strip().split()
                                 if len(toks) >= 2:
@@ -829,8 +831,8 @@ class _BridgeResolverMixin:
                     for bline in lines[
                         max(0, cnode.line_start - 1) : min(len(lines), cnode.line_end)
                     ]:
-                        if m := _GO_STRUCT_FIELD_RE.match(bline):
-                            fname, ftype = m.groups()
+                        if go_fm := _GO_STRUCT_FIELD_RE.match(bline):
+                            fname, ftype = go_fm.groups()
                             if fname not in {"type", "struct", "func"}:
                                 record_field(cid, fname, ftype)
                 for sid in sids:
@@ -864,8 +866,8 @@ class _BridgeResolverMixin:
                     for bline in lines[
                         max(0, cnode.line_start - 1) : min(len(lines), cnode.line_end)
                     ]:
-                        if m := _RUST_STRUCT_FIELD_RE.match(bline):
-                            fname, raw_t = m.groups()
+                        if rust_fm := _RUST_STRUCT_FIELD_RE.match(bline):
+                            fname, raw_t = rust_fm.groups()
                             record_field(cid, fname, _strip_rust_type(raw_t))
                 for sid in sids:
                     sym = self.symbols[sid]
@@ -1015,13 +1017,13 @@ class _BridgeResolverMixin:
                         if caller is None:
                             continue
                         target_owner, method_name = m.groups()
-                        dst_id: str | None = None
+                        jvm_dst_id: str | None = None
                         if target_owner == "this" and caller.parent_name:
-                            cid = local_classes.get(caller.parent_name)
-                            if cid:
-                                mids = self.methods_by_class.get(cid, {}).get(method_name, ())
-                                dst_id = mids[0] if mids else None
-                        if dst_id is None:
+                            owner_cid = local_classes.get(caller.parent_name)
+                            if owner_cid:
+                                mids = self.methods_by_class.get(owner_cid, {}).get(method_name, ())
+                                jvm_dst_id = mids[0] if mids else None
+                        if jvm_dst_id is None:
                             owner_types = var_types.get((caller.symbol_id, target_owner), [])
                             if not owner_types and caller.parent_name in local_classes:
                                 owner_types = list(
@@ -1035,16 +1037,16 @@ class _BridgeResolverMixin:
                                 for tid in self._resolve_type_ids(rel, ot, caller.family):
                                     mids = self.methods_by_class.get(tid, {}).get(method_name, ())
                                     if mids:
-                                        dst_id = mids[0]
+                                        jvm_dst_id = mids[0]
                                         break
-                                if dst_id:
+                                if jvm_dst_id:
                                     break
-                        if dst_id is None:
-                            dst_id = self._find_preferred_symbol(rel, method_name)
-                        if dst_id and dst_id != caller.symbol_id:
+                        if jvm_dst_id is None:
+                            jvm_dst_id = self._find_preferred_symbol(rel, method_name)
+                        if jvm_dst_id and jvm_dst_id != caller.symbol_id:
                             self._upgrade_or_add_edge(
                                 caller.symbol_id,
-                                dst_id,
+                                jvm_dst_id,
                                 "async_task",
                                 lineno,
                                 confidence=0.88,
@@ -1056,7 +1058,7 @@ class _BridgeResolverMixin:
                 for rm in _LARAVEL_ROUTE_RE.finditer(source):
                     stmt = rm.group(1)
                     lineno = source.count("\n", 0, rm.start()) + 1
-                    route_id: str | None = None
+                    route_id = None
                     if arr_m := re.search(
                         r"\[\s*\\?([A-Za-z_\\][\w\\]*)::class\s*,\s*['\"]([A-Za-z_]\w*)['\"]\s*\]",
                         stmt,

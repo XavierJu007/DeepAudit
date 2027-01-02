@@ -9,7 +9,26 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from typing import Protocol
+
+    class _GoBridgeGraph(Protocol):
+        symbols: Mapping[str, Any]
+        by_file: Mapping[str, Sequence[str]]
+        methods_by_class: Mapping[str, Mapping[str, Sequence[str]]]
+        class_impls: Mapping[str, Sequence[str]]
+        _di_field_types: Mapping[tuple[str, str], Sequence[str]]
+
+        def _find_preferred_symbol(self, from_file: str, name: str) -> str | None: ...
+
+        def _enclosing_symbol(self, file_path: str, line: int) -> Any: ...
+
+        def _resolve_type_ids(
+            self, file_path: str, type_name: str, lang_family: str
+        ) -> list[str]: ...
 
 _GENERIC_UTILITY_NAMES = frozenset(
     {
@@ -349,7 +368,7 @@ def _resolve_go_symbol_in_pkg(
 
 
 def _resolve_go_callable(
-    graph: Any,
+    graph: _GoBridgeGraph,
     rel: str,
     expr: str,
     lineno: int,

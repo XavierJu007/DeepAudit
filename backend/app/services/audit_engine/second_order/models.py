@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from . import _so_attr
 
@@ -477,8 +477,8 @@ class _RouteIndex:
     has_routes: bool = False
 
 def _camel_to_snake(name: str) -> str:
-    s1 = _so_attr("re", re).sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
-    return _so_attr("re", re).sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+    s1 = cast(str, _so_attr("re", re).sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name))
+    return cast(str, _so_attr("re", re).sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)).lower()
 
 def _short_symbol(symbol: str) -> str:
     cleaned = symbol.strip()
@@ -489,7 +489,7 @@ def _short_symbol(symbol: str) -> str:
     return cleaned
 
 def _clip_snippet(text: str) -> str:
-    compact = _so_attr("re", re).sub(r"\s+", " ", text).strip()
+    compact = cast(str, _so_attr("re", re).sub(r"\s+", " ", text).strip())
     if len(compact) <= _so_attr("_MAX_SNIPPET_CHARS", _MAX_SNIPPET_CHARS):
         return compact
     return compact[: _so_attr("_MAX_SNIPPET_CHARS", _MAX_SNIPPET_CHARS) - 3].rstrip() + "..."
@@ -586,10 +586,13 @@ def _normalize_redis_key(expr: str, constants: dict[str, str]) -> str:
         raw = _so_attr("_extract_static_prefix", _extract_static_prefix)(first_arg, constants)
     if not raw:
         return ""
-    raw = _so_attr("re", re).sub(r"(?:\$\{[^}]*\}|\{[^}]*\}|%[sdv]|:[*]|:\s*$)", "", raw)
+    raw = cast(
+        str,
+        _so_attr("re", re).sub(r"(?:\$\{[^}]*\}|\{[^}]*\}|%[sdv]|:[*]|:\s*$)", "", raw),
+    )
     raw = raw.lower().strip().strip(":-_/.* ")
-    raw = _so_attr("re", re).sub(r"[:/\s]+", ":", raw)
-    raw = _so_attr("re", re).sub(r"[^a-z0-9:_-]", "", raw).strip(":-_")
+    raw = cast(str, _so_attr("re", re).sub(r"[:/\s]+", ":", raw))
+    raw = cast(str, _so_attr("re", re).sub(r"[^a-z0-9:_-]", "", raw)).strip(":-_")
     if len(raw) < 2 or raw in {"key", "id", "val", "value", "data", "tmp"}:
         return ""
     return raw[:64]
@@ -634,7 +637,7 @@ def _extract_static_prefix(expr: str, constants: dict[str, str]) -> str:
     # Literal string (optionally followed by + var / format / etc.)
     lit = _so_attr("re", re).match(r"^[fFrRbBuU]?([\"'`])([^\"'`]*)", stripped)
     if lit:
-        return lit.group(2)
+        return cast(str, lit.group(2))
     # Bare identifier matching a known constant.
     ident = _so_attr("re", re).match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", stripped)
     if ident and ident.group(1) in constants:
@@ -642,7 +645,7 @@ def _extract_static_prefix(expr: str, constants: dict[str, str]) -> str:
     # String literal inside a second nested join or concatenation.
     nested = _so_attr("re", re).search(r"[\"']([^\"'\n]{2,100})[\"']", stripped)
     if nested:
-        return nested.group(1)
+        return cast(str, nested.group(1))
     return ""
 
 def _split_first_arg(arg_text: str) -> str:

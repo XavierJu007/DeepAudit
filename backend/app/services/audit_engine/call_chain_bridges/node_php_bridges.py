@@ -34,7 +34,19 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from typing import Protocol
+
+    class _PhpBridgeGraph(Protocol):
+        symbols: Mapping[str, Any]
+        classes_by_name: Mapping[str, Sequence[str]]
+        methods_by_class: Mapping[str, Mapping[str, Sequence[str]]]
+        imports_by_file: Mapping[
+            str, Sequence[tuple[str | None, str | None, str | None, str | None]]
+        ]
 
 # ---------------------------------------------------------------------------
 # Shared TS / Node.js patterns
@@ -415,7 +427,7 @@ def _is_static_php_string_expr(expr: str) -> bool:
     return True
 
 
-def _resolve_php_class_id(graph: Any, from_file: str, raw_name: str) -> str | None:
+def _resolve_php_class_id(graph: _PhpBridgeGraph, from_file: str, raw_name: str) -> str | None:
     clean = _strip_php_type(raw_name)
     if not clean:
         return None
@@ -445,7 +457,7 @@ def _resolve_php_class_id(graph: Any, from_file: str, raw_name: str) -> str | No
 
 
 def _resolve_php_method_id(
-    graph: Any,
+    graph: _PhpBridgeGraph,
     from_file: str,
     raw_class: str,
     method_name: str,

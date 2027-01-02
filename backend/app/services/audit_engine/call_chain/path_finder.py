@@ -46,6 +46,7 @@ from .models import (
     CompositionalSummaryRecord,
     SupergraphEdge,
     TracedCallChain,
+    _CallSupergraphHostMixin,
     _extract_guards_from_lines,
     _extract_param_names,
     _normalize_rel,
@@ -53,7 +54,7 @@ from .models import (
 )
 
 
-class _PathFinderMixin:
+class _PathFinderMixin(_CallSupergraphHostMixin):
     """Mixin providing tracing, sink discovery, summarization, and LSP disambiguation."""
 
     def _resolve_root_symbols(self, symbol_name: str, file_path: str | None = None) -> list[str]:
@@ -384,7 +385,7 @@ class _PathFinderMixin:
             elif isinstance(item, str) and item in self.symbols:
                 ep_ids.add(item)
 
-        best_by_key: dict[tuple[str, str, str], tuple[tuple[Any, ...], _chain_cls]] = {}
+        best_by_key: dict[tuple[str, str, str], tuple[tuple[Any, ...], TracedCallChain]] = {}
         for sink in sinks:
             sink_file = _normalize_rel(sink.get("file_path"))
             sink_line = int(sink.get("line") or sink.get("line_start") or 1)
@@ -593,7 +594,7 @@ class _PathFinderMixin:
                         ambiguous_nodes.add(sid)
 
         ordered = self._reverse_topo_sccs(subgraph_ids)
-        summaries: dict[str, _summary_cls] = {}
+        summaries: dict[str, CompositionalSummaryRecord] = {}
         llm_calls = 0
 
         for sid in ordered:

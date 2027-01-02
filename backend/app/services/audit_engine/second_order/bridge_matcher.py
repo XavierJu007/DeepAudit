@@ -6,7 +6,7 @@ import hashlib
 import re
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from . import _so_attr
 from .ast_detectors import (
@@ -729,20 +729,21 @@ def _classify_writes(
                 cur_sym, depth = frontier.pop(0)
                 if depth >= 2:
                     continue
-                for c_file, c_sym, c_line, c_annot in lightweight_callers.get(cur_sym, ()):
-                    matched = _so_attr("_match_routes_direct", _match_routes_direct)(c_file, c_sym, c_line, route_idx)
-                    if matched:
-                        found_routes.update(matched)
-                    elif c_annot or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file):
-                        heuristic_hit = True
-                    c_short = _so_attr("_short_symbol", _short_symbol)(c_sym)
-                    if (
-                        c_short
-                        and c_short not in visited
-                        and c_short.lower() not in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES)
-                    ):
-                        visited.add(c_short)
-                        frontier.append((c_short, depth + 1))
+                if lightweight_callers is not None:
+                    for c_file, c_sym, c_line, c_annot in lightweight_callers.get(cur_sym, ()):
+                        matched = _so_attr("_match_routes_direct", _match_routes_direct)(c_file, c_sym, c_line, route_idx)
+                        if matched:
+                            found_routes.update(matched)
+                        elif c_annot or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file):
+                            heuristic_hit = True
+                        c_short = _so_attr("_short_symbol", _short_symbol)(c_sym)
+                        if (
+                            c_short
+                            and c_short not in visited
+                            and c_short.lower() not in _so_attr("_GENERIC_CALLER_NAMES", _GENERIC_CALLER_NAMES)
+                        ):
+                            visited.add(c_short)
+                            frontier.append((c_short, depth + 1))
             if found_routes:
                 return True, sorted(found_routes)
             if heuristic_hit:
@@ -774,7 +775,7 @@ def _classify_writes(
             ns_short, stmt_id = rw.mapper_key
             if rw.mapper_key not in xml_mapper_routes:
                 ext = False
-                routes: set[str] = set()
+                xml_routes: set[str] = set()
                 sg_resolved = False
                 if call_supergraph is not None:
                     sg_resolved, sg_routes = _so_attr("_trace_supergraph_mapper_routes", _trace_supergraph_mapper_routes)(
@@ -787,7 +788,7 @@ def _classify_writes(
                     )
                     if sg_resolved:
                         ext = bool(sg_routes)
-                        routes.update(sg_routes)
+                        xml_routes.update(sg_routes)
                 if not sg_resolved:
                     if lightweight_callers is None:
                         lightweight_callers = _so_attr("_build_lightweight_callers", _build_lightweight_callers)(files, spans_by_file)
@@ -795,10 +796,10 @@ def _classify_writes(
                         matched = _so_attr("_match_routes_direct", _match_routes_direct)(c_file, c_sym, c_line, route_idx)
                         if matched:
                             ext = True
-                            routes.update(matched)
+                            xml_routes.update(matched)
                         elif c_annot or _so_attr("_CONTROLLER_FILE_RE", _CONTROLLER_FILE_RE).search(c_file):
                             ext = True
-                xml_mapper_routes[rw.mapper_key] = (ext, sorted(routes))
+                xml_mapper_routes[rw.mapper_key] = (ext, sorted(xml_routes))
             ext, routes_list = xml_mapper_routes[rw.mapper_key]
             # Avoid duplicating the XML statement when a non-XML Java write on the same table
             # is already attributed to the exact same route set.
@@ -849,7 +850,7 @@ def _chain_id(write: StorageWriteSite, read: StorageReadSink) -> str:
             read.sink_kind,
         ]
     )
-    return _so_attr("hashlib", hashlib).sha256(payload.encode("utf-8")).hexdigest()[:12]
+    return cast(str, _so_attr("hashlib", hashlib).sha256(payload.encode("utf-8")).hexdigest()[:12])
 
 def _link_chains_and_facts(
     writes: list[StorageWriteSite],
