@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, HTTPException, Query, Request
@@ -89,6 +89,7 @@ async def list_agent_findings(task_id: str, severity: str | None=None, vulnerabi
         stmt = stmt.where(AgentFinding.critic_verdict == critic_verdict)
     sev_rank = case((func.lower(AgentFinding.severity) == 'critical', 1), (func.lower(AgentFinding.severity) == 'high', 2), (func.lower(AgentFinding.severity) == 'medium', 3), (func.lower(AgentFinding.severity) == 'low', 4), else_=5)
     stmt = stmt.order_by(sev_rank, AgentFinding.created_at.desc(), AgentFinding.id.desc())
+    rows: Sequence[AgentFinding]
     if not include_suppressed and active_suppression_map:
         all_rows = (await db.execute(stmt)).scalars().all()
         filtered = [row for row in all_rows if _at_attr('compute_finding_fingerprint', compute_finding_fingerprint)(row) not in active_suppression_map]
@@ -131,7 +132,7 @@ async def get_agent_finding(task_id: str, finding_id: str, db: AsyncSession=Depe
     if finding is None or finding.task_id != task_id:
         raise HTTPException(status_code=404, detail='发现不存在')
     annotations = await _at_attr('annotate_findings_with_fp_memory', annotate_findings_with_fp_memory)(db, task.project_id, [finding], current_tree_hash=_at_attr('_task_tree_hash', _task_tree_hash)(task))
-    return _at_attr('_serialize_finding', _serialize_finding)(finding, annotations.get(finding.id), active_suppression_map=_at_attr('get_active_suppression_map', get_active_suppression_map)(task.project_id))
+    return cast(AgentFindingResponse, _at_attr('_serialize_finding', _serialize_finding)(finding, annotations.get(finding.id), active_suppression_map=_at_attr('get_active_suppression_map', get_active_suppression_map)(task.project_id)))
 
 
 async def update_agent_finding(task_id: str, finding_id: str, body: FindingUpdateRequest, background_tasks: BackgroundTasks, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> AgentFindingResponse:
@@ -223,7 +224,7 @@ async def update_agent_finding(task_id: str, finding_id: str, body: FindingUpdat
         )
         background_tasks.add_task(_at_attr('_background_verify_finding_patch', _fallback_bg_verify), task_id, finding.id, current_user.id)
     annotations = await _at_attr('annotate_findings_with_fp_memory', annotate_findings_with_fp_memory)(db, project_id, [finding], current_tree_hash=tree_hash)
-    return _at_attr('_serialize_finding', _serialize_finding)(finding, annotations.get(finding.id), active_suppression_map=_at_attr('get_active_suppression_map', get_active_suppression_map)(project_id))
+    return cast(AgentFindingResponse, _at_attr('_serialize_finding', _serialize_finding)(finding, annotations.get(finding.id), active_suppression_map=_at_attr('get_active_suppression_map', get_active_suppression_map)(project_id)))
 
 
 async def get_task_security_memory(task_id: str, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> dict[str, Any]:
@@ -299,7 +300,7 @@ async def get_agent_task_diff(task_id: str, baseline_task_id: str | None=None, d
     current_norm = [_at_attr('normalize_agent_finding', normalize_agent_finding)(item) for item in current_findings]
     baseline_norm = [_at_attr('normalize_agent_finding', normalize_agent_finding)(item) for item in baseline_findings]
     suppressed_fingerprints = set(suppressed_map.keys())
-    diff_result = _at_attr('compute_task_diff', compute_task_diff)(baseline_norm, current_norm, baseline_task_id=baseline_task.id if baseline_task is not None else None, current_task_id=task.id, suppressed_fingerprints=suppressed_fingerprints)
+    diff_result: dict[str, Any] = _at_attr('compute_task_diff', compute_task_diff)(baseline_norm, current_norm, baseline_task_id=baseline_task.id if baseline_task is not None else None, current_task_id=task.id, suppressed_fingerprints=suppressed_fingerprints)
     from app.services.audit_engine.impact_cone import compare_findings_to_baseline
     impact_cone = task.repo_stats.get('impact_cone') if isinstance(task.repo_stats, dict) and isinstance(task.repo_stats.get('impact_cone'), dict) else None
     diff_result['baseline_diff'] = compare_findings_to_baseline(current_norm, baseline_norm, impact_cone=impact_cone)
@@ -411,16 +412,10 @@ async def compare_agent_tasks(
         prior_fixed_fps = set()
 
     repo_stats = task.repo_stats if isinstance(task.repo_stats, dict) else {}
-    impact_cone = (
-        repo_stats.get("impact_cone")
-        if isinstance(repo_stats.get("impact_cone"), dict)
-        else None
-    )
-    inc_summary = (
-        repo_stats.get("incremental_summary")
-        if isinstance(repo_stats.get("incremental_summary"), dict)
-        else {}
-    )
+    raw_impact_cone = repo_stats.get("impact_cone")
+    impact_cone = raw_impact_cone if isinstance(raw_impact_cone, dict) else None
+    raw_inc_summary = repo_stats.get("incremental_summary")
+    inc_summary = raw_inc_summary if isinstance(raw_inc_summary, dict) else {}
     reused_slices = int(inc_summary.get("reusable_slices") or repo_stats.get("slices_skipped_memory") or 0)
     impacted_slices = int(inc_summary.get("impacted_slices") or 0)
 

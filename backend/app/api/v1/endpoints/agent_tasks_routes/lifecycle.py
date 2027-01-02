@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, Depends, HTTPException, Query, Request
@@ -26,6 +26,7 @@ from pydantic import (
     model_validator,
 )
 from sqlalchemy import func, null, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
@@ -237,7 +238,7 @@ def _normalize_expand_file_path(raw: str) -> str:
     parts = [part for part in slashed.split('/') if part]
     if any(part == '..' for part in parts):
         raise HTTPException(status_code=400, detail=f'禁止路径穿越: {text}')
-    normalized = _at_attr('posixpath', posixpath).normpath(slashed)
+    normalized: str = _at_attr('posixpath', posixpath).normpath(slashed)
     if normalized in {'', '.', '..'} or normalized.startswith(('../', '/')):
         raise HTTPException(status_code=400, detail=f'非法的文件路径: {text}')
     return normalized
@@ -247,8 +248,8 @@ class AgentTaskCreate(BaseModel):
     project_id: str = Field(..., description='项目 ID')
     name: str | None = Field(None, description='任务名称')
     description: str | None = Field(None, description='任务描述')
-    engine_mode: Literal['standard', 'deep_joern', 'deep_codeql'] = EngineMode.STANDARD
-    audit_profile: Literal['quick', 'standard', 'deep', 'ensemble'] | None = AuditProfile.DEEP
+    engine_mode: Literal['standard', 'deep_joern', 'deep_codeql'] = 'standard'
+    audit_profile: Literal['quick', 'standard', 'deep', 'ensemble'] | None = 'deep'
     audit_domain: Literal['security', 'quality', 'performance', 'all'] | None = None
     ensemble_config: EnsembleConfig | None = None
     max_concurrency: int = Field(2, ge=1, le=16)
@@ -274,25 +275,35 @@ class AgentTaskCreate(BaseModel):
 
     @field_validator('audit_profile')
     @classmethod
-    def default_profile(cls, value):
-        return value or AuditProfile.DEEP
+    def default_profile(
+        cls, value: Literal['quick', 'standard', 'deep', 'ensemble'] | None
+    ) -> Literal['quick', 'standard', 'deep', 'ensemble']:
+        return value or 'deep'
 
     @field_validator('role_models')
     @classmethod
-    def check_role_models(cls, value):
-        return _at_attr('_validate_task_role_models', _validate_task_role_models)(value)
+    def check_role_models(
+        cls, value: dict[str, dict[str, Any]] | None
+    ) -> dict[str, dict[str, Any]] | None:
+        return cast(
+            dict[str, dict[str, Any]] | None,
+            _at_attr('_validate_task_role_models', _validate_task_role_models)(value),
+        )
 
     @field_validator('ensemble_config', mode='before')
     @classmethod
-    def check_ensemble_config(cls, value):
-        return _at_attr('validate_ensemble_config', validate_ensemble_config)(value)
+    def check_ensemble_config(cls, value: Any) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            _at_attr('validate_ensemble_config', validate_ensemble_config)(value),
+        )
 
 
 class AgentTaskResumeRequest(BaseModel):
     checkpoint_id: str | None = None
-    token_budget: int | None = Field(None, ge=0)
-    additional_token_budget: int | None = Field(None, ge=1000)
-    timeout_seconds: int | None = Field(None, ge=0, le=86400)
+    token_budget: int | None = Field(default=None, ge=0)
+    additional_token_budget: int | None = Field(default=None, ge=1000)
+    timeout_seconds: int | None = Field(default=None, ge=0, le=86400)
 
 
 class ExpandSlicesRequest(BaseModel):
@@ -378,33 +389,53 @@ class AgentTaskResponse(BaseModel):
 
     @field_validator('audit_domain', mode='before')
     @classmethod
-    def _default_audit_domain(cls, value):
-        return _at_attr('normalize_audit_domain', normalize_audit_domain)(value)
+    def _default_audit_domain(
+        cls, value: Any
+    ) -> Literal['security', 'quality', 'performance', 'all']:
+        return cast(
+            Literal['security', 'quality', 'performance', 'all'],
+            _at_attr('normalize_audit_domain', normalize_audit_domain)(value),
+        )
 
     @field_validator('dual_critic_high_severity', mode='before')
     @classmethod
-    def _default_dual_critic(cls, value):
+    def _default_dual_critic(cls, value: Any) -> bool:
         return True if value is None else bool(value)
 
     @field_validator('force_full_reaudit', mode='before')
     @classmethod
-    def _default_force_reaudit(cls, value):
+    def _default_force_reaudit(cls, value: Any) -> bool:
         return False if value is None else bool(value)
 
     @field_validator('role_models', mode='after')
     @classmethod
-    def _strip_role_model_secrets(cls, value):
-        return _at_attr('sanitize_role_models', sanitize_role_models)(value)
+    def _strip_role_model_secrets(
+        cls, value: dict[str, dict[str, Any]] | None
+    ) -> dict[str, dict[str, Any]] | None:
+        return cast(
+            dict[str, dict[str, Any]] | None,
+            _at_attr('sanitize_role_models', sanitize_role_models)(value),
+        )
 
     @field_validator('ensemble_config', mode='after')
     @classmethod
-    def _strip_ensemble_config_secrets(cls, value):
-        return _at_attr('sanitize_ensemble_config', sanitize_ensemble_config)(value)
+    def _strip_ensemble_config_secrets(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            _at_attr('sanitize_ensemble_config', sanitize_ensemble_config)(value),
+        )
 
     @field_validator('live_verification', mode='after')
     @classmethod
-    def _strip_live_verification_secrets(cls, value):
-        return _at_attr('sanitize_live_verification_for_response', sanitize_live_verification_for_response)(value)
+    def _strip_live_verification_secrets(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            _at_attr('sanitize_live_verification_for_response', sanitize_live_verification_for_response)(value),
+        )
 
     @model_validator(mode='after')
     def _normalize_legacy_partial(self) -> AgentTaskResponse:
@@ -487,7 +518,7 @@ class AgentFindingResponse(BaseModel):
         copied = dict(value)
         if isinstance(copied.get('blind_repro'), dict):
             copied['blind_repro'] = _at_attr('redact_blind_repro_payload', redact_blind_repro_payload)(copied['blind_repro'])
-        return _at_attr('redact_log_value', redact_log_value)(copied)
+        return cast(dict[str, Any] | None, _at_attr('redact_log_value', redact_log_value)(copied))
 
 
 class FindingLocalizeRequest(BaseModel):
@@ -743,7 +774,7 @@ class TaskSummaryResponse(BaseModel):
 async def _get_project_root(project: Project, task_id: str, branch_name: str | None=None, github_token: str | None=None, gitlab_token: str | None=None, gitea_token: str | None=None, ssh_private_key: str | None=None, event_emitter: Any | None=None, cancel_check: Callable[[], bool] | None=None, with_fingerprint: bool=False, workspace_id: str | None=None, *, bitbucket_token: str | None=None, gitblit_token: str | None=None) -> str | tuple[str, str]:
     """Resolve and stage a project workspace cleanly (tested directly by security regressions)."""
     del event_emitter
-    return await _at_attr('load_project_workspace', load_project_workspace)(project, task_id, branch_name=branch_name, github_token=github_token, gitlab_token=gitlab_token, gitea_token=gitea_token, bitbucket_token=bitbucket_token, gitblit_token=gitblit_token, ssh_private_key=ssh_private_key, cancel_check=cancel_check or (lambda: _at_attr('is_task_cancelled', is_task_cancelled)(task_id)), git_clone_fn=_at_attr('run_git_clone', run_git_clone), with_fingerprint=with_fingerprint, workspace_id=workspace_id)
+    return cast(str | tuple[str, str], await _at_attr('load_project_workspace', load_project_workspace)(project, task_id, branch_name=branch_name, github_token=github_token, gitlab_token=gitlab_token, gitea_token=gitea_token, bitbucket_token=bitbucket_token, gitblit_token=gitblit_token, ssh_private_key=ssh_private_key, cancel_check=cancel_check or (lambda: _at_attr('is_task_cancelled', is_task_cancelled)(task_id)), git_clone_fn=_at_attr('run_git_clone', run_git_clone), with_fingerprint=with_fingerprint, workspace_id=workspace_id))
 
 
 async def _run_agent_task(task_id: str, timeout_seconds: float | None, *, resume: bool=False, checkpoint_id: str | None=None) -> None:
@@ -764,7 +795,7 @@ async def _execute_agent_task(task_id: str, *, resume: bool=False, checkpoint_id
 
     async def _on_steering_check(_phase: str) -> list[dict[str, Any]]:
         async with _at_attr('async_session_factory', async_session_factory)() as db:
-            return await _at_attr('consume_pending_steering_events', consume_pending_steering_events)(db, task_id)
+            return cast(list[dict[str, Any]], await _at_attr('consume_pending_steering_events', consume_pending_steering_events)(db, task_id))
     options = {'resume': True, 'checkpoint_id': checkpoint_id} if resume else {}
     run_id = str(uuid4())
     token = _at_attr('_scheduled_run_id', _scheduled_run_id).set(run_id)
@@ -902,6 +933,7 @@ def _serialize_finding(finding: AgentFinding, fp_annotation: dict[str, Any] | No
     translations = raw_translations if isinstance(raw_translations, dict) and raw_translations else None
     raw_artifact = meta.get('verification_artifact')
     verification_artifact = raw_artifact if isinstance(raw_artifact, dict) else None
+    expected_observation: str | None
     raw_expected = meta.get('expected_observation')
     if isinstance(raw_expected, str) and raw_expected:
         expected_observation = raw_expected
@@ -996,7 +1028,7 @@ def _build_tree_response(task_id: str, rows: list[AgentTreeNode]) -> AgentTreeRe
     )
 
 
-async def create_agent_task(request: AgentTaskCreate, background_tasks: BackgroundTasks, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user), http_request: Request=None) -> Any:
+async def create_agent_task(request: AgentTaskCreate, background_tasks: BackgroundTasks, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user), http_request: Request=cast(Request, None)) -> Any:
     project, _ = await _at_attr('require_project_permission', require_project_permission)(db, request.project_id, current_user, _at_attr('ProjectPermission', ProjectPermission).SCAN)
     if request.branch_name and (not _at_attr('validate_branch_name', validate_branch_name)(request.branch_name)):
         raise HTTPException(status_code=400, detail='无效的分支名称')
@@ -1085,16 +1117,16 @@ async def _task_responses(db: AsyncSession, tasks: Sequence[AgentTask]) -> list[
             if sev in {'critical', 'high', 'medium', 'low'}:
                 bucket[sev] += 1
         for resp in responses:
-            bucket = proj.get(resp.id)
-            if bucket is None:
+            resp_bucket = proj.get(resp.id)
+            if resp_bucket is None:
                 continue
-            resp.suppressed_findings_count = bucket['suppressed']
-            resp.findings_count = bucket['active']
-            resp.verified_count = bucket['verified']
-            resp.critical_count = bucket['critical']
-            resp.high_count = bucket['high']
-            resp.medium_count = bucket['medium']
-            resp.low_count = bucket['low']
+            resp.suppressed_findings_count = resp_bucket['suppressed']
+            resp.findings_count = resp_bucket['active']
+            resp.verified_count = resp_bucket['verified']
+            resp.critical_count = resp_bucket['critical']
+            resp.high_count = resp_bucket['high']
+            resp.medium_count = resp_bucket['medium']
+            resp.low_count = resp_bucket['low']
     return responses
 
 
@@ -1162,7 +1194,10 @@ async def resume_agent_task(task_id: str, background_tasks: BackgroundTasks, bod
         next_timeout = body.timeout_seconds or None
     elif task.status == AgentTaskStatus.FAILED and task.error_message and ('秒上限' in task.error_message or 'timed out' in task.error_message.lower()):
         next_timeout = None
-    result = await db.execute(update(AgentTask).where(AgentTask.id == task_id, AgentTask.status == task.status).values(status=AgentTaskStatus.RUNNING, error_message=None, completed_at=None, audit_plan=queued, token_budget=budget, timeout_seconds=next_timeout))
+    result = cast(
+        CursorResult[Any],
+        await db.execute(update(AgentTask).where(AgentTask.id == task_id, AgentTask.status == task.status).values(status=AgentTaskStatus.RUNNING, error_message=None, completed_at=None, audit_plan=queued, token_budget=budget, timeout_seconds=next_timeout)),
+    )
     if result.rowcount != 1:
         raise HTTPException(status_code=409, detail='任务状态已变更，请勿重复恢复')
     await db.commit()
@@ -1213,7 +1248,10 @@ async def expand_agent_task_slices(task_id: str, body: ExpandSlicesRequest, back
     if remaining_skipped_scope or 'slices_skipped_scope' in next_repo_stats:
         next_repo_stats['slices_skipped_scope'] = remaining_skipped_scope
     queued = {**plan, **_at_attr('worker_identity', worker_identity)(), 'auto_retry_count': 0, 'auto_resume_rounds': 0, 'startup_auto_resume_count': 0, 'run_id': None, 'run_started_at': datetime.now(UTC).isoformat(), 'resume_requested': True, 'requested_checkpoint_id': None, 'expand_requested': True, 'expanded_slice_keys': sorted(set(plan.get('expanded_slice_keys') or []) | set(expanded_slice_keys))}
-    result = await db.execute(update(AgentTask).where(AgentTask.id == task_id, AgentTask.status == task.status).values(status=AgentTaskStatus.RUNNING, error_message=None, completed_at=None, audit_plan=queued, slices_total=next_slices_total, repo_stats=next_repo_stats or None))
+    result = cast(
+        CursorResult[Any],
+        await db.execute(update(AgentTask).where(AgentTask.id == task_id, AgentTask.status == task.status).values(status=AgentTaskStatus.RUNNING, error_message=None, completed_at=None, audit_plan=queued, slices_total=next_slices_total, repo_stats=next_repo_stats or None)),
+    )
     if result.rowcount != 1:
         raise HTTPException(status_code=409, detail='任务状态已变更，请勿重复提交扩展')
     await _at_attr('record_audit_event', record_audit_event)(db, action='agent_task.expand_slices', resource_type='agent_task', resource_id=task.id, actor=current_user, status='success', summary=f'追加深挖审计切片: {len(expanded_slice_ids)} 项', details={'project_id': task.project_id, 'expanded_count': len(expanded_slice_ids), 'file_paths_count': len(clean_file_paths)}, commit=False)
@@ -1225,7 +1263,10 @@ async def expand_agent_task_slices(task_id: str, body: ExpandSlicesRequest, back
 async def cancel_agent_task(task_id: str, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> dict[str, str]:
     task, _ = await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user, allow_creator_member=True, for_update=True)
     local_cancel = _at_attr('_cancel_events', _cancel_events).get(task_id)
-    result = await db.execute(update(AgentTask).where(AgentTask.id == task.id, AgentTask.status.not_in(_at_attr('_TERMINAL_TASK_STATUSES', _TERMINAL_TASK_STATUSES))).values(status=AgentTaskStatus.CANCELLED, completed_at=datetime.now(UTC)))
+    result = cast(
+        CursorResult[Any],
+        await db.execute(update(AgentTask).where(AgentTask.id == task.id, AgentTask.status.not_in(_at_attr('_TERMINAL_TASK_STATUSES', _TERMINAL_TASK_STATUSES))).values(status=AgentTaskStatus.CANCELLED, completed_at=datetime.now(UTC))),
+    )
     if result.rowcount:
         await _at_attr('record_audit_event', record_audit_event)(db, action='agent_task.cancel', resource_type='agent_task', resource_id=task.id, actor=current_user, status='success', summary=f'取消 Agent 审计任务: {task.name or task.id}', details={'project_id': task.project_id}, commit=False)
     await db.commit()

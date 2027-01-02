@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -105,7 +105,7 @@ async def list_agent_blackboard(task_id: str, note_type: str | None=None, db: As
 async def get_agent_tree(task_id: str, db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> AgentTreeResponse:
     await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user)
     rows = (await db.execute(select(AgentTreeNode).where(AgentTreeNode.task_id == task_id).order_by(AgentTreeNode.depth.asc(), AgentTreeNode.created_at.asc()))).scalars().all()
-    return _at_attr('_build_tree_response', _build_tree_response)(task_id, rows)
+    return cast(AgentTreeResponse, _at_attr('_build_tree_response', _build_tree_response)(task_id, rows))
 
 
 async def list_agent_events(task_id: str, response: Response, after_sequence: int=Query(0, ge=0), before_sequence: int | None=Query(None, ge=1), limit: int=Query(500, ge=1, le=1000), db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> list[AgentEventResponse]:
@@ -148,7 +148,7 @@ async def stream_agent_events(task_id: str, after_sequence: int=Query(0, ge=0), 
     async with db:
         await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user)
 
-    async def event_generator():
+    async def event_generator() -> AsyncIterator[str]:
         bus = _at_attr('get_task_bus', get_task_bus)(task_id)
         queue = bus.subscribe() if bus else None
         try:
@@ -501,7 +501,7 @@ async def _try_build_bundle_sbom(project: Project, task: AgentTask, current_user
     try:
         loaded = await _at_attr('_stage_task_workspace', _stage_task_workspace)(project, task, current_user, workspace_id) if project.source_type == 'repository' else await _at_attr('_get_project_root', _get_project_root)(project, task.id, branch_name=task.branch_name, workspace_id=workspace_id)
         workspace_path = Path(loaded[0] if isinstance(loaded, tuple) else loaded)
-        return await _at_attr('asyncio', asyncio).to_thread(generate_cyclonedx_sbom, workspace_path, project.name)
+        return cast(dict[str, Any] | None, await _at_attr('asyncio', asyncio).to_thread(generate_cyclonedx_sbom, workspace_path, project.name))
     except Exception as exc:
         logger.warning('Omitting SBOM from deliverable bundle for task %s: %s', task.id, _at_attr('redact_secrets', redact_secrets)(str(exc)))
         return None
@@ -509,7 +509,7 @@ async def _try_build_bundle_sbom(project: Project, task: AgentTask, current_user
         await _at_attr('asyncio', asyncio).to_thread(_at_attr('cleanup_workspace', cleanup_workspace), workspace_id)
 
 
-async def generate_audit_report(task_id: str, format: Literal['markdown', 'json', 'pdf', 'html', 'slides', 'csv', 'bundle']=Query('markdown'), locale: str='zh', db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)):
+async def generate_audit_report(task_id: str, format: Literal['markdown', 'json', 'pdf', 'html', 'slides', 'csv', 'bundle']=Query('markdown'), locale: str='zh', db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user)) -> Any:
     task, project = await _at_attr('_get_authorized_task', _get_authorized_task)(db, task_id, current_user)
     sev_rank = case((func.lower(AgentFinding.severity) == 'critical', 1), (func.lower(AgentFinding.severity) == 'high', 2), (func.lower(AgentFinding.severity) == 'medium', 3), (func.lower(AgentFinding.severity) == 'low', 4), else_=5)
     findings = (await db.execute(select(AgentFinding).where(AgentFinding.task_id == task_id).order_by(sev_rank, AgentFinding.created_at.desc()))).scalars().all()
@@ -557,12 +557,12 @@ async def generate_audit_report(task_id: str, format: Literal['markdown', 'json'
     markdown_doc = _at_attr('build_markdown_report', build_markdown_report)(task, project.name, findings, locale=locale)
     sarif_findings = _at_attr('_filter_findings_preserving_suppressed', _filter_findings_preserving_suppressed)([f for f in findings if f.critic_verdict != CriticVerdict.REJECTED_FP], suppressed_map)
     sarif_doc = _at_attr('export_task_sarif', export_task_sarif)(task, sarif_findings, kind='agent', suppressed_map=suppressed_map)
-    pdf_bytes: bytes | None = None
+    bundle_pdf_bytes: bytes | None = None
     try:
-        pdf_bytes = await _at_attr('asyncio', asyncio).to_thread(ReportGenerator.generate_agent_report, task_payload, active_dicts, project=project.name, locale=locale, audit_domain=audit_domain, suppressed_findings=suppressed_dicts, repo_stats=repo_stats)
+        bundle_pdf_bytes = await _at_attr('asyncio', asyncio).to_thread(ReportGenerator.generate_agent_report, task_payload, active_dicts, project=project.name, locale=locale, audit_domain=audit_domain, suppressed_findings=suppressed_dicts, repo_stats=repo_stats)
     except OSError as exc:
         logger.warning('WeasyPrint native libraries unavailable; omitting PDF from bundle for task %s: %s', task.id, _at_attr('redact_secrets', redact_secrets)(str(exc)))
     sbom_doc, patch_text = await _at_attr('_build_bundle_workspace_artifacts', _build_bundle_workspace_artifacts)(project, task, current_user, active_dicts, repo_stats)
-    zip_bytes = build_deliverable_zip(task=task_payload, project_name=project.name, active_findings=active_dicts, suppressed_findings=suppressed_dicts, repo_stats=repo_stats, audit_domain=audit_domain, locale=locale, html_doc=html_doc, pdf_bytes=pdf_bytes, slides_html=slides_html, markdown_doc=markdown_doc, sarif_doc=sarif_doc, patch_text=patch_text, sbom_doc=sbom_doc)
+    zip_bytes = build_deliverable_zip(task=task_payload, project_name=project.name, active_findings=active_dicts, suppressed_findings=suppressed_dicts, repo_stats=repo_stats, audit_domain=audit_domain, locale=locale, html_doc=html_doc, pdf_bytes=bundle_pdf_bytes, slides_html=slides_html, markdown_doc=markdown_doc, sarif_doc=sarif_doc, patch_text=patch_text, sbom_doc=sbom_doc)
     filename = f'shadowlens-deliverables-{task.id[:8]}.zip'
     return Response(content=zip_bytes, media_type='application/zip', headers={'Content-Disposition': _at_attr('_sarif_content_disposition', _sarif_content_disposition)(filename)})

@@ -138,8 +138,10 @@ async def blind_reproduce_agent_finding(task_id: str, finding_id: str, body: Bli
     active_findings = [f for f in all_findings if f.critic_verdict != CriticVerdict.REJECTED_FP]
     task.verified_count = sum(1 for f in active_findings if f.is_verified)
     repo_stats = dict(task.repo_stats or {})
-    telemetry = dict(repo_stats.get('stage_telemetry')) if isinstance(repo_stats.get('stage_telemetry'), dict) else {}
-    existing_vb = dict(telemetry.get('verification_breakdown')) if isinstance(telemetry.get('verification_breakdown'), dict) else {}
+    raw_telemetry = repo_stats.get('stage_telemetry')
+    telemetry = dict(raw_telemetry) if isinstance(raw_telemetry, dict) else {}
+    raw_vb = telemetry.get('verification_breakdown')
+    existing_vb = dict(raw_vb) if isinstance(raw_vb, dict) else {}
     telemetry['verification_breakdown'] = {**existing_vb, **_at_attr('compute_verification_breakdown', compute_verification_breakdown)(active_findings)}
     repo_stats['stage_telemetry'] = telemetry
     task.repo_stats = repo_stats
@@ -221,7 +223,7 @@ async def verify_agent_finding_patch(task_id: str, finding_id: str, body: Verify
         outcome = await _at_attr('asyncio', asyncio).to_thread(_at_attr('verify_single_finding_patch', verify_single_finding_patch), finding_dict, project_root, test_command=test_command, timeout_seconds=timeout_seconds)
     finally:
         _at_attr('cleanup_workspace', cleanup_workspace)(workspace_id)
-    outcome_dict = outcome.to_dict()
+    outcome_dict: dict[str, Any] = outcome.to_dict()
     _at_attr('_apply_patch_verification_outcome', _apply_patch_verification_outcome)(finding, outcome_dict)
     await _at_attr('record_audit_event', record_audit_event)(db, action='finding.verify_patch', resource_type='agent_finding', resource_id=finding.id, actor=current_user, status='success', summary=f"补丁验证 {finding.id}: {outcome_dict['patch_status']}", details={'task_id': task_id, 'project_id': task.project_id, 'patch_status': outcome_dict['patch_status'], 'tests_passed': outcome_dict['tests_passed']}, commit=False)
     await db.commit()
@@ -318,7 +320,7 @@ async def verify_composite_chain_live(task_id: str, chain_id: str, body: ChainVe
             if stack is not None:
                 await stack.close()
             _at_attr('cleanup_workspace', cleanup_workspace)(workspace_id)
-    sanitized_chain = _at_attr('redact_blind_repro_payload', redact_blind_repro_payload)(updated_chain)
+    sanitized_chain: dict[str, Any] = _at_attr('redact_blind_repro_payload', redact_blind_repro_payload)(updated_chain)
     next_chains = list(source_chains)
     next_chains[target_idx] = sanitized_chain
     summary_map['composed_attack_chains'] = next_chains
@@ -345,7 +347,7 @@ async def distill_agent_finding_rule(task_id: str, finding_id: str, body: Distil
     if finding is None or finding.task_id != task_id:
         raise HTTPException(status_code=404, detail='发现不存在')
     try:
-        result = await _at_attr('asyncio', asyncio).to_thread(_at_attr('distill_finding_to_private_pack', distill_finding_to_private_pack), _at_attr('_finding_row_to_dict', _finding_row_to_dict)(finding), verdict=body.verdict, triage_reason=body.triage_reason, repo_root=_at_attr('_REPO_ROOT', _REPO_ROOT))
+        result: dict[str, Any] = await _at_attr('asyncio', asyncio).to_thread(_at_attr('distill_finding_to_private_pack', distill_finding_to_private_pack), _at_attr('_finding_row_to_dict', _finding_row_to_dict)(finding), verdict=body.verdict, triage_reason=body.triage_reason, repo_root=_at_attr('_REPO_ROOT', _REPO_ROOT))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_at_attr('redact_secrets', redact_secrets)(str(exc))) from exc
     await _at_attr('record_audit_event', record_audit_event)(db, action='finding.distill_rule', resource_type='agent_finding', resource_id=finding.id, actor=current_user, status='success', summary=f"沉淀私有规则 {result.get('rule_id')} ({body.verdict})", details={'task_id': task_id, 'project_id': task.project_id, 'verdict': body.verdict, 'rule_id': result.get('rule_id'), 'rule_kind': result.get('rule_kind')}, commit=False)
