@@ -1242,7 +1242,7 @@ async def test_python_deps_builder_hardening_mount_and_volume_cleanup(tmp_path: 
     builder_c.remove.assert_called_once_with(force=True, v=True)
 
     app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
-    assert "network_mode" not in app_kw  # attached strictly to internal network
+    assert app_kw["network_mode"].startswith("shadowlens-net-")  # attached strictly to internal network
     assert "/deps/pkg" in app_kw["environment"]["PYTHONPATH"]
     deps_mounts = [m for m in app_kw["mounts"] if m["Target"] == "/deps"]
     assert len(deps_mounts) == 1
@@ -1342,7 +1342,7 @@ async def test_go_deps_builder_cgo_check_hardening_and_volume_cleanup(tmp_path: 
     builder_c.remove.assert_called_once_with(force=True, v=True)
 
     app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
-    assert "network_mode" not in app_kw
+    assert app_kw["network_mode"].startswith("shadowlens-net-")
     assert app_kw["environment"]["GOPROXY"] == "off"
     assert "/opt/sl-bin/bin/server" in app_kw["command"][-1]
     bin_mounts = [m for m in app_kw["mounts"] if m["Target"] == "/opt/sl-bin"]
@@ -1466,7 +1466,7 @@ async def test_node_builder_prefers_sandbox_builder_image_and_keeps_minimal_runt
     app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
     assert app_kw["image"] == DEFAULT_BASE_SANDBOX_IMAGE
     assert app_kw["image"] != DEFAULT_BUILDER_SANDBOX_IMAGE
-    assert "network_mode" not in app_kw
+    assert app_kw["network_mode"].startswith("shadowlens-net-")
     assert app_kw["cap_drop"] == ["ALL"]
     assert app_kw["security_opt"] == ["no-new-privileges:true"]
     assert app_kw["read_only"] is True
@@ -1524,7 +1524,7 @@ async def test_go_cgo_builder_prefers_sandbox_builder_image_and_keeps_minimal_ru
     app_kw = next(kw for kw, _ in ctrs if kw["labels"]["shadowlens.role"] == "app")
     assert app_kw["image"] == DEFAULT_JVM_GO_SANDBOX_IMAGE
     assert app_kw["image"] != DEFAULT_BUILDER_SANDBOX_IMAGE
-    assert "network_mode" not in app_kw
+    assert app_kw["network_mode"].startswith("shadowlens-net-")
     assert app_kw["environment"]["GOPROXY"] == "off"
     assert app_kw["cap_drop"] == ["ALL"]
     assert app_kw["security_opt"] == ["no-new-privileges:true"]
