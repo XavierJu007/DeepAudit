@@ -414,3 +414,74 @@ def test_build_unified_fix_diff_preserves_leading_indentation(tmp_path: Path) ->
 
     # Whitespace-only fix_code returns empty string
     assert build_unified_fix_diff(_make_finding(fix_code="   \n\t  "), repo) == ""
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "leaked"),
+    [
+        ('password = """DbPass42Example"""', "password = [REDACTED]", "DbPass42Example"),
+        ("password = '''DbPass42Example'''", "password = [REDACTED]", "DbPass42Example"),
+        ('secret = """\nline1Secret\nline2Secret\n"""', "secret = [REDACTED]", "line1Secret"),
+        ("secret = '''\nline1Secret\nline2Secret\n'''", "secret = [REDACTED]", "line2Secret"),
+        ('api_key = """TruncSecret', "api_key = [REDACTED]", "TruncSecret"),
+        ("api_key = '''TruncSingle", "api_key = [REDACTED]", "TruncSingle"),
+        ('password = """esc\\"""stillSecret"""', "password = [REDACTED]", "stillSecret"),
+        ('password = """a""bSecret""" ok = 1', "password = [REDACTED] ok = 1", "bSecret"),
+        ('password = """""" ok = 1', "password = [REDACTED] ok = 1", '"""'),
+        ('password = "" ok = 1', "password = [REDACTED] ok = 1", '""'),
+        (
+            'password = """firstSecret""" + """second"""',
+            'password = [REDACTED] + """second"""',
+            "firstSecret",
+        ),
+        ('token = """trail\\', "token = [REDACTED]", "trail"),
+    ],
+)
+def test_redact_secrets_triple_quoted_assignments(raw: str, expected: str, leaked: str) -> None:
+    redacted = redact_secrets(raw)
+    assert redacted == expected
+    assert leaked not in redacted
+    assert redact_secrets(redacted) == redacted
+
+
+def test_triple_quoted_secret_redacted_in_log_value_and_markdown_report() -> None:
+    snippet = "password = \"\"\"DbPass42Example\"\"\"\nsecret = '''\nMultiLine99\n'''"
+    log_clean = redact_log_value({"code_snippet": snippet})
+    assert "DbPass42Example" not in log_clean["code_snippet"]
+    assert "MultiLine99" not in log_clean["code_snippet"]
+
+    md = build_task_markdown_report(
+        task={"id": "t-pi-triple", "status": "completed", "quality_score": 80},
+        issues=[
+            {
+                "title": "Hardcoded password",
+                "severity": "high",
+                "file_path": "app/cfg.py",
+                "line_start": 1,
+                "code_snippet": snippet,
+            }
+        ],
+        project="triple-quote-repro",
+        locale="en",
+    )
+    assert "DbPass42Example" not in md
+    assert "MultiLine99" not in md
+    assert "password = [REDACTED]" in md
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        'password = """' + '"' * 65536,
+        "password = '''" + "'" * 65536,
+        'password = """' + '""a' * 22000,
+        'password = """' + '\\"' * 33000,
+        'password = """' * 5000,
+    ],
+)
+def test_redact_secrets_triple_quoted_64kb_linear_time(payload: str) -> None:
+    t0 = time.perf_counter()
+    redacted = redact_secrets(payload)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert redacted.startswith("password = [REDACTED]")
+    assert elapsed_ms < _REDOS_BUDGET_MS, f"Triple-quoted redaction took {elapsed_ms:.2f}ms"

@@ -36,7 +36,9 @@ _CREDENTIAL_ASSIGNMENT = re.compile(r"""(?ix)
         (?:(?:access|refresh|auth|github|gitlab|gitea|bitbucket|gitblit)[-_]?)?token|
         password|passwd|(?:client[-_]?)?secret|key)
       \b["']? (?:[ \t]*:[ \t]*(?:str|string|bytes)[ \t]*(?==))? \s*[:=]\s*)
-    (?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=\r|\n|\Z)) |
+    (?:"{3}(?:\\[\s\S]|[^"\\]|"(?!""))*(?:"{3}|\\?\Z) |
+       '{3}(?:\\[\s\S]|[^'\\]|'(?!''))*(?:'{3}|\\?\Z) |
+       "(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=\r|\n|\Z)) |
        '(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=\r|\n|\Z)) |
        `(?:\\[^\r\n]|[^`\\\r\n])*(?:`|\\?(?=\r|\n|\Z)) |
        (?:(?:bearer|basic|token)\s+)? (?:\[REDACTED(?:\s+len=\d+)?\]|[^\s,;&}"'\]])+)
