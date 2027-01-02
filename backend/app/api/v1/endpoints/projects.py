@@ -19,7 +19,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -138,8 +138,7 @@ class OwnerSchema(BaseModel):
     avatar_url: str | None = None
     role: str | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ProjectResponse(BaseModel):
@@ -160,8 +159,7 @@ class ProjectResponse(BaseModel):
     capabilities: dict[str, bool] | None = None
     code_stats: dict[str, Any] | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 def _serialize_project(project: Project, effective_role: str | None) -> ProjectResponse:
@@ -991,7 +989,7 @@ async def scan_project(
         if scan_request and scan_request.diff_base
         else None,
         exclude_patterns=json.dumps(exclude_patterns or []),
-        scan_config=json.dumps(scan_request.dict()) if scan_request else "{}",
+        scan_config=json.dumps(scan_request.model_dump()) if scan_request else "{}",
     )
     db.add(task)
     await db.flush()

@@ -66,8 +66,7 @@ class AuditIssueSchema(BaseModel):
     needs_reconfirmation: bool = False
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 def _serialize_issue(
@@ -148,8 +147,7 @@ class ProjectSchema(BaseModel):
     created_at: datetime
     updated_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class AuditTaskSchema(BaseModel):
@@ -180,8 +178,7 @@ class AuditTaskSchema(BaseModel):
     created_at: datetime
     project: ProjectSchema | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 @router.get("/", response_model=list[AuditTaskSchema])

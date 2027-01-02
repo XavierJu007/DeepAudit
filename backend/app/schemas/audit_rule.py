@@ -5,7 +5,7 @@
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def _validate_reference_url(value: str | None) -> str | None:
@@ -81,8 +81,7 @@ class AuditRuleResponse(AuditRuleBase):
         except ValueError:
             return None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ==================== 审计规则集 ====================
@@ -130,8 +129,7 @@ class AuditRuleSetResponse(AuditRuleSetBase):
     rules_count: int = 0
     enabled_rules_count: int = 0
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class AuditRuleSetListResponse(BaseModel):

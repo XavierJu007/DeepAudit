@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BeforeValidator, EmailStr, Field, SecretStr, field_validator, validator
-from pydantic_settings import BaseSettings
+from pydantic import BeforeValidator, EmailStr, Field, SecretStr, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 OptionalTopP = Annotated[
     float | None,
@@ -71,14 +71,16 @@ class Settings(BaseSettings):
     POSTGRES_USER: str = "postgres"
     POSTGRES_PASSWORD: str = "postgres"
     POSTGRES_DB: str = "deepaudit"
-    DATABASE_URL: str | None = None
+    DATABASE_URL: str | None = Field(default=None, validate_default=True)
 
-    @validator("DATABASE_URL", pre=True)
-    def assemble_db_connection(cls, v: str | None, values: dict[str, Any]) -> str:
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def assemble_db_connection(cls, v: Any, info: ValidationInfo) -> str:
         if isinstance(v, str) and v.strip():
             return v.strip()
         from sqlalchemy.engine import URL
 
+        values = info.data
         server = str(values.get("POSTGRES_SERVER") or "")
         host: str | None = server or None
         port: int | None = None
@@ -213,11 +215,12 @@ class Settings(BaseSettings):
     SANDBOX_CAP_DROP: str = "SYS_ADMIN,NET_ADMIN,SYS_PTRACE,SYS_RAWIO,SYS_MODULE,SYS_BOOT,MKNOD,AUDIT_WRITE,AUDIT_CONTROL,SETFCAP,MAC_OVERRIDE,MAC_ADMIN"  # 丢弃的 Linux 能力，逗号分隔，设置 ALL 丢弃全部
     SANDBOX_NO_NEW_PRIVILEGES: bool = True  # 禁止提权，某些环境可能需要关闭
 
-    class Config:
-        case_sensitive = True
-        hide_input_in_errors = True
-        env_file = ".env"
-        extra = "ignore"  # 忽略额外的环境变量（如 VITE_* 前端变量）
+    model_config = SettingsConfigDict(
+        case_sensitive=True,
+        hide_input_in_errors=True,
+        env_file=".env",
+        extra="ignore",  # 忽略额外的环境变量（如 VITE_* 前端变量）
+    )
 
 
 settings = Settings()

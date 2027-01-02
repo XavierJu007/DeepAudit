@@ -313,7 +313,7 @@ async def update_rule_set(
         if rule_set.created_by != current_user.id:
             raise HTTPException(status_code=403, detail="无权修改此规则集")
 
-        update_data = rule_set_in.dict(exclude_unset=True)
+        update_data = rule_set_in.model_dump(exclude_unset=True)
         for field, value in update_data.items():
             if field == "severity_weights" and value is not None:
                 setattr(rule_set, field, json.dumps(value))
@@ -626,7 +626,7 @@ async def update_rule(
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
 
-    update_data = rule_in.dict(exclude_unset=True)
+    update_data = rule_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(rule, field, value)
 

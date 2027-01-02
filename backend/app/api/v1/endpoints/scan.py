@@ -23,7 +23,7 @@ from fastapi import (
     Query,
     UploadFile,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -399,7 +399,7 @@ async def scan_stored_zip(
         created_by=current_user.id,
         task_type="zip_upload",
         status="pending",
-        scan_config=json.dumps(scan_request.dict()) if scan_request else "{}",
+        scan_config=json.dumps(scan_request.model_dump()) if scan_request else "{}",
     )
     db.add(task)
     await db.commit()
@@ -580,8 +580,7 @@ class InstantAnalysisResponse(BaseModel):
     analysis_result: str  # JSON字符串，包含完整的分析结果
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 async def get_user_config_dict(db: AsyncSession, user_id: str) -> dict:

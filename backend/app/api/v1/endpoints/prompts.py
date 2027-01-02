@@ -213,7 +213,7 @@ async def update_prompt_template(
             raise HTTPException(status_code=403, detail="无权修改此模板")
 
         # 更新字段
-        update_data = template_in.dict(exclude_unset=True)
+        update_data = template_in.model_dump(exclude_unset=True)
         for field, value in update_data.items():
             if field == "variables" and value is not None:
                 setattr(template, field, json.dumps(value))
