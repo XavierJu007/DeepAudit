@@ -4,13 +4,19 @@ Token Estimator - Token 计数器
 使用 tiktoken 进行精确计数，不可用时回退到启发式估算。
 """
 
+from __future__ import annotations
+
 import json
 import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tiktoken import Encoding
 
 logger = logging.getLogger(__name__)
 
 # tiktoken 编码器缓存
-_encoders: dict = {}
+_encoders: dict[str, Encoding | None] = {}
 _tiktoken_available: bool | None = None  # None=未检测, True=可用, False=不可用
 _logged_method: bool = False  # 是否已输出使用方案日志
 
@@ -59,7 +65,7 @@ def _check_tiktoken_availability(log_result: bool = False) -> bool:
 _check_tiktoken_availability(log_result=False)
 
 
-def _get_tiktoken_encoder(model: str):
+def _get_tiktoken_encoder(model: str) -> Encoding | None:
     """
     获取 tiktoken 编码器（带缓存）
 

@@ -331,8 +331,8 @@ def resolve_effective_policy(
     enforcement = MaskingEnforcement(
         mode=mode,
         locked=locked,
-        force_pii=force_pii,
-        allow_local_bypass=allow_local_bypass,
-        allow_custom_regex=allow_custom_regex,
+        forcePii=force_pii,
+        allowLocalBypass=allow_local_bypass,
+        allowCustomRegex=allow_custom_regex,
     )
     return policy, enforcement, forced_secrets

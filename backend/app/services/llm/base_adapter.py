@@ -4,7 +4,8 @@ LLM适配器基类
 
 import asyncio
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import Any, NoReturn, TypeVar
 
 import httpx
 
@@ -23,15 +24,19 @@ from .types import (
     sanitized_llm_detail,
 )
 
+_T = TypeVar("_T")
 
-async def _reject_redirect(response):
+
+async def _reject_redirect(response: httpx.Response) -> None:
     if response.has_redirect_location:
         # Provider URLs can contain credentials (for example Baidu's OAuth query).
         raise httpx.HTTPStatusError("Model endpoint returned a redirect", request=response.request, response=response)
 
 
-def model_http_client(base_url: str | None, timeout) -> httpx.AsyncClient:
-    hooks = {"response": [_reject_redirect]}
+def model_http_client(
+    base_url: str | None, timeout: httpx.Timeout | float | None
+) -> httpx.AsyncClient:
+    hooks: dict[str, list[Callable[..., Awaitable[Any]]]] = {"response": [_reject_redirect]}
     if not base_url or is_allowlisted_endpoint(base_url):
         return httpx.AsyncClient(timeout=timeout, follow_redirects=False, event_hooks=hooks)
 
@@ -39,7 +44,7 @@ def model_http_client(base_url: str | None, timeout) -> httpx.AsyncClient:
     # preserving the HTTP Host header and the original TLS certificate/SNI name.
     origin = httpx.URL(base_url)
 
-    async def pin_destination(request: httpx.Request):
+    async def pin_destination(request: httpx.Request) -> None:
         url = request.url
         if (url.scheme, url.raw_host, url.port) != (origin.scheme, origin.raw_host, origin.port):
             raise ValueError("模型请求地址与配置不匹配")
@@ -75,6 +80,10 @@ class BaseLLMAdapter(ABC):
         """发送请求并获取响应"""
         pass
 
+    def stream_complete(self, request: LLMRequest) -> AsyncGenerator[dict[str, Any], None]:
+        """流式发送请求并产出事件"""
+        raise NotImplementedError
+
     def get_provider(self) -> LLMProvider:
         """获取提供商名称"""
         return self.config.provider
@@ -92,7 +101,7 @@ class BaseLLMAdapter(ABC):
             )
         return True
 
-    async def with_timeout(self, coro, timeout_seconds: int | None = None) -> Any:
+    async def with_timeout(self, coro: Awaitable[_T], timeout_seconds: int | None = None) -> _T:
         """处理超时"""
         timeout = timeout_seconds or self.config.timeout
         try:
@@ -106,7 +115,9 @@ class BaseLLMAdapter(ABC):
     def _error_secrets(self) -> tuple[str | None, ...]:
         return (self.config.api_key, *self.config.custom_headers.values())
 
-    def handle_error(self, error: Any, context: str = "", api_response: str = None) -> None:
+    def handle_error(
+        self, error: Any, context: str = "", api_response: str | None = None
+    ) -> NoReturn:
         """处理API错误
 
         Args:
@@ -175,9 +186,11 @@ class BaseLLMAdapter(ABC):
             api_response=api_response
         )
 
-    async def retry(self, fn, max_attempts: int = 3, delay: float = 1.0) -> Any:
+    async def retry(
+        self, fn: Callable[[], Awaitable[_T]], max_attempts: int = 3, delay: float = 1.0
+    ) -> _T:
         """重试逻辑"""
-        last_error = None
+        last_error: Exception | None = None
 
         for attempt in range(max_attempts):
             try:
@@ -200,9 +213,11 @@ class BaseLLMAdapter(ABC):
                     # 指数退避
                     await asyncio.sleep(delay * (2 ** attempt))
 
+        if last_error is None:
+            raise RuntimeError("retry called with max_attempts <= 0")
         raise last_error
 
-    def build_headers(self, additional_headers: dict[str, str] = None) -> dict[str, str]:
+    def build_headers(self, additional_headers: dict[str, str] | None = None) -> dict[str, str]:
         """构建请求头"""
         headers = {
             "Content-Type": "application/json",
@@ -213,7 +228,7 @@ class BaseLLMAdapter(ABC):
             headers.update(self.config.custom_headers)
         return headers
 
-    async def close(self):
+    async def close(self) -> None:
         """关闭客户端"""
         if self._client:
             await self._client.aclose()

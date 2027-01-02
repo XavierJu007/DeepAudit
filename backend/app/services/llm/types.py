@@ -76,7 +76,7 @@ class LLMConfig:
             return max(self.max_tokens, 65536)
         return max(self.max_tokens, 32768)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.base_url = trusted_model_endpoint(self.base_url)
         self.custom_headers = parse_custom_headers(self.custom_headers)
         if self.model:
@@ -463,7 +463,11 @@ def trusted_model_endpoint(value: str | None) -> str | None:
 
 def resolve_public_endpoint(host: str, port: int) -> list[str]:
     records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    addresses = [public_ip(record[4][0], _ENDPOINT_ERROR) for record in records]
+    addresses = [
+        public_ip(addr, _ENDPOINT_ERROR)
+        for record in records
+        if isinstance((addr := record[4][0]), str)
+    ]
     if not addresses:
         raise socket.gaierror("No addresses returned for model endpoint")
     return addresses
@@ -472,7 +476,12 @@ def resolve_public_endpoint(host: str, port: int) -> list[str]:
 def validate_outbound_endpoint_ip(base_url: str | None) -> None:
     if not base_url or is_allowlisted_endpoint(base_url):
         return
-    url = urlsplit(trusted_model_endpoint(base_url))
+    trusted = trusted_model_endpoint(base_url)
+    if not trusted:
+        return
+    url = urlsplit(trusted)
+    if not url.hostname:
+        raise ValueError(_ENDPOINT_ERROR)
     try:
         resolve_public_endpoint(url.hostname, url.port or (443 if url.scheme == "https" else 80))
     except socket.gaierror:
@@ -480,7 +489,7 @@ def validate_outbound_endpoint_ip(base_url: str | None) -> None:
         pass
 
 
-def parse_custom_headers(value) -> dict[str, str]:
+def parse_custom_headers(value: Any) -> dict[str, str]:
     if value is None or value == "":
         return {}
     headers = json.loads(value) if isinstance(value, str) else value

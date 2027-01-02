@@ -26,13 +26,14 @@ class _HttpxQueryFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         # HTTPX passes the URL as a formatting argument, sometimes as an httpx.URL.
         message = record.getMessage()
-        parts = []
+        parts: list[str] = []
         end = 0
         for name in self._names.finditer(message):
             if name.start() < end or unquote(name[1]).lower() not in self._sensitive:
                 continue
             parts.extend((message[end : name.end()], "[REDACTED]"))
-            end = self._value.match(message, name.end()).end()
+            value_match = self._value.match(message, name.end())
+            end = value_match.end() if value_match is not None else name.end()
         if parts:
             parts.append(message[end:])
             record.msg, record.args = "".join(parts), ()
@@ -79,7 +80,8 @@ class BaiduAdapter(BaseLLMAdapter):
         # 解析API Key和Secret Key
         if ":" not in self.config.api_key:
             raise LLMError(
-                "百度API需要同时提供API Key和Secret Key，格式：api_key:secret_key", provider="baidu"
+                "百度API需要同时提供API Key和Secret Key，格式：api_key:secret_key",
+                provider=LLMProvider.BAIDU,
             )
 
         api_key, secret_key = self.config.api_key.split(":", 1)
@@ -100,7 +102,7 @@ class BaiduAdapter(BaseLLMAdapter):
         if response.status_code != 200:
             raise LLMError(
                 f"获取百度access_token失败 (HTTP {response.status_code})",
-                provider="baidu",
+                provider=LLMProvider.BAIDU,
                 status_code=response.status_code,
             )
 
@@ -110,7 +112,7 @@ class BaiduAdapter(BaseLLMAdapter):
             data = None
         token = data.get("access_token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token:
-            raise LLMError("百度API未返回有效的access_token", provider="baidu")
+            raise LLMError("百度API未返回有效的access_token", provider=LLMProvider.BAIDU)
 
         self._access_token = token
         return token

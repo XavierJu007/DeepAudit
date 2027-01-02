@@ -71,7 +71,9 @@ class LLMFactory:
     @classmethod
     def _create_native_adapter(cls, config: LLMConfig) -> BaseLLMAdapter:
         """创建原生适配器（仅用于 API 格式特殊的提供商）"""
-        native_adapter_map = {
+        native_adapter_map: dict[
+            LLMProvider, type[BaiduAdapter | MinimaxAdapter | DoubaoAdapter]
+        ] = {
             LLMProvider.BAIDU: BaiduAdapter,
             LLMProvider.MINIMAX: MinimaxAdapter,
             LLMProvider.DOUBAO: DoubaoAdapter,

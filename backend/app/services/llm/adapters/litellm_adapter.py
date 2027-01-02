@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -53,7 +54,7 @@ async def _track_stream_response(response: httpx.Response) -> None:
 
 
 @contextmanager
-def _capture_stream_responses(bucket: list[httpx.Response]):
+def _capture_stream_responses(bucket: list[httpx.Response]) -> Iterator[None]:
     token = _active_stream_responses.set(bucket)
     try:
         yield
@@ -80,7 +81,7 @@ _EMPTY_REASONING_ERROR_RE = re.compile(
 )
 
 
-def _clean_stream_error_summary(detail: str, *, max_len: int = 180) -> str:
+def _clean_stream_error_summary(detail: str | None, *, max_len: int = 180) -> str:
     text = _BOILERPLATE_TRAILER_RE.sub("", detail or "")
     text = _INLINE_SECRET_RE.sub("[REDACTED]", text)
     text = re.sub(r"\s+", " ", text).strip(" :;-–—")
@@ -89,7 +90,7 @@ def _clean_stream_error_summary(detail: str, *, max_len: int = 180) -> str:
     return text
 
 
-def _classify_stream_error(detail: str) -> tuple[str, str] | None:
+def _classify_stream_error(detail: str | None) -> tuple[str, str] | None:
     if _REASONING_LOOP_ERROR_RE.search(detail or ""):
         summary = _clean_stream_error_summary(detail)
         msg = (
@@ -109,13 +110,13 @@ def _classify_stream_error(detail: str) -> tuple[str, str] | None:
     return None
 
 
-def _field(value, name, default=None):
+def _field(value: Any, name: str, default: Any = None) -> Any:
     if isinstance(value, dict):
         return value.get(name, default)
     return getattr(value, name, default)
 
 
-def _reasoning(message):
+def _reasoning(message: Any) -> str | None:
     for source in (message, _field(message, "provider_specific_fields")):
         for key in ("reasoning_content", "reasoning"):
             value = _field(source, key)
@@ -124,7 +125,7 @@ def _reasoning(message):
     return None
 
 
-def _usage(raw):
+def _usage(raw: Any) -> LLMUsage | None:
     if raw is None or all(
         _field(raw, key) is None for key in ("prompt_tokens", "completion_tokens", "total_tokens")
     ):
@@ -144,7 +145,7 @@ def _usage(raw):
     )
 
 
-def _tool_call(raw):
+def _tool_call(raw: Any) -> dict[str, Any]:
     function = _field(raw, "function")
     arguments = _field(function, "arguments")
     if arguments is not None and not isinstance(arguments, str):
@@ -215,7 +216,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
             or urlsplit(self._api_base or "").hostname == "openrouter.ai"
         )
         self._litellm_model = self._get_litellm_model()
-        self._provider_client = None
+        self._provider_client: Any = None
 
     def _get_litellm_model(self) -> str:
         """获取 LiteLLM 格式的模型名称
@@ -268,7 +269,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
             return re.sub(r"/v1/?$", "", self._api_base, flags=re.I)
         return self._api_base
 
-    def _request_client(self):
+    def _request_client(self) -> Any:
         """Use the provider's supported client type with redirects disabled."""
         import litellm
         from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -307,7 +308,14 @@ class LiteLLMAdapter(BaseLLMAdapter):
                     base_url = self._api_base
 
                     class RelayHTTPHandler(AsyncHTTPHandler):
-                        def create_client(self, timeout, **kwargs):
+                        def create_client(
+                            self,
+                            timeout: float | httpx.Timeout | None,
+                            event_hooks: Mapping[str, list[Callable[..., Any]]] | None = None,
+                            ssl_verify: Any = None,
+                            shared_session: Any = None,
+                            **kwargs: Any,
+                        ) -> httpx.AsyncClient:
                             client = model_http_client(base_url, timeout)
                             if _track_stream_response not in client.event_hooks["response"]:
                                 client.event_hooks["response"].append(_track_stream_response)
@@ -511,7 +519,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
             or None,
         )
 
-    async def stream_complete(self, request: LLMRequest):
+    async def stream_complete(self, request: LLMRequest) -> AsyncGenerator[dict[str, Any], None]:
         """Stream text, reasoning and indexed function deltas, then one metered result."""
         import litellm
         from openai import AsyncStream
@@ -531,7 +539,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
         )
         accumulated_content = ""
         accumulated_reasoning = ""
-        calls = {}
+        calls: dict[int, dict[str, Any]] = {}
         final_usage = None
         finish_reason = None
         response = None
@@ -539,7 +547,7 @@ class LiteLLMAdapter(BaseLLMAdapter):
         provider_usage = None
         tracked_responses: list[httpx.Response] = []
 
-        async def provider_chunks(stream):
+        async def provider_chunks(stream: AsyncIterator[Any]) -> AsyncGenerator[Any, None]:
             # LiteLLM 1.x filters reasoning-only deltas and rebuilds usage without the upstream cost.
             nonlocal provider_usage
             async for chunk in stream:
@@ -664,13 +672,14 @@ class LiteLLMAdapter(BaseLLMAdapter):
             detail = self._extract_api_response(e)
             fatal = FatalLLMError.from_provider(e, self.config, api_response=detail)
             status = getattr(e, "status_code", None)
-            if fatal is not None:
-                status = fatal.status_code
-                error_type = {
-                    401: "authentication",
-                    402: "quota_exceeded",
-                    403: "permission_denied",
-                }[status]
+            fatal_error_types = {
+                401: "authentication",
+                402: "quota_exceeded",
+                403: "permission_denied",
+            }
+            if fatal is not None and (fatal_status := fatal.status_code) is not None:
+                status = fatal_status
+                error_type = fatal_error_types[fatal_status]
                 user_message = str(fatal)
             elif (classified := _classify_stream_error(detail)) is not None:
                 error_type, user_message = classified

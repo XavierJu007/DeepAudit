@@ -64,7 +64,8 @@ def _string_list(value: Any) -> list[str] | None:
 
 def _extract_model_metadata(item: dict[str, Any]) -> dict[str, Any]:
     meta: dict[str, Any] = {}
-    top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+    raw_top_provider = item.get("top_provider")
+    top_provider = raw_top_provider if isinstance(raw_top_provider, dict) else {}
     context_window = next(
         (
             val

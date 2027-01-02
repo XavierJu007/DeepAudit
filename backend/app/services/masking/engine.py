@@ -21,6 +21,7 @@ from app.services.masking.rules import (
     PII_RULES,
     SECRET_KINDS,
     SECRET_RULES,
+    MaskRule,
     compile_custom_words,
     compile_extra_patterns,
     has_version_prefix,
@@ -102,7 +103,7 @@ def mask_text(
     candidates: list[tuple[int, int, int, str, str, str]] = []
 
     categories = policy.categories
-    active_rules = []
+    active_rules: list[MaskRule] = []
     if policy.secrets:
         active_rules.extend(rule for rule in SECRET_RULES if getattr(categories, rule.category))
     if policy.personal:
@@ -518,7 +519,7 @@ def preview_masking(
         masked=masked,
         count=len(hits),
         hits=hits,
-        roundtrip_ok=roundtrip_ok,
-        elapsed_ms=elapsed_ms,
+        roundtripOk=roundtrip_ok,
+        elapsedMs=elapsed_ms,
         enforcement=enforcement,
     )

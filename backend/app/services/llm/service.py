@@ -7,11 +7,11 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
 from app.core.config import settings
 from app.services.masking import (
@@ -97,6 +97,18 @@ def _cross_file_prompt_block(cross_file_context: str | None, is_chinese: bool) -
 
 class OutputLimitError(ValueError):
     """The provider exhausted its output budget before finishing the report."""
+
+
+class CodeAnalyzer(Protocol):
+    """Typed callable contract returned by ``LLMService.prepare_code_analysis``."""
+
+    def __call__(
+        self,
+        code: str,
+        language: str,
+        *,
+        cross_file_context: str | None = None,
+    ) -> Awaitable[dict[str, Any]]: ...
 
 
 class LLMService:
@@ -347,9 +359,15 @@ class LLMService:
     def _get_output_language(self) -> str:
         """获取输出语言配置（优先使用用户配置）"""
         user_other_config = self._user_config.get("otherConfig", {})
-        return user_other_config.get("outputLanguage") or getattr(
-            settings, "OUTPUT_LANGUAGE", "zh-CN"
+        lang = (
+            user_other_config.get("outputLanguage")
+            if isinstance(user_other_config, dict)
+            else None
         )
+        if isinstance(lang, str) and lang:
+            return lang
+        default_lang = getattr(settings, "OUTPUT_LANGUAGE", "zh-CN")
+        return str(default_lang or "zh-CN")
 
     def _build_system_prompt(self, is_chinese: bool) -> str:
         """构建系统提示词（支持中英文）"""
@@ -603,15 +621,15 @@ Please analyze the following code:
 
     def _chat_request(
         self,
-        messages,
-        temperature,
-        max_tokens,
-        tools,
-        tool_choice,
-        parallel_tool_calls,
-        reasoning_effort,
-        extra_body,
-    ):
+        messages: list[dict[str, Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any | None,
+        parallel_tool_calls: bool | None,
+        reasoning_effort: str | None,
+        extra_body: dict[str, Any] | None,
+    ) -> LLMRequest:
         if self.config.provider in NATIVE_ONLY_PROVIDERS and (
             tools or any(m.get("tool_calls") or m["role"] == "tool" for m in messages)
         ):
@@ -655,7 +673,7 @@ Please analyze the following code:
         response = self._restore_response(
             await self.adapter_factory(self.config).complete(request), masking_active
         )
-        result = {
+        result: dict[str, Any] = {
             "content": response.content,
             "finish_reason": response.finish_reason,
             "usage": asdict(response.usage or LLMUsage(0, 0, 0)),
@@ -719,7 +737,7 @@ Please analyze the following code:
         parallel_tool_calls: bool | None = None,
         reasoning_effort: str | None = None,
         extra_body: dict[str, Any] | None = None,
-    ):
+    ) -> AsyncGenerator[dict[str, Any], None]:
         request = self._chat_request(
             messages,
             temperature,
@@ -957,7 +975,9 @@ Please analyze the following code:
         """从markdown代码块提取JSON"""
         match = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text)
         if match:
-            return json.loads(match.group(1))
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
         raise ValueError("No markdown code block found")
 
     def _extract_json_object(self, text: str) -> dict[str, Any]:
@@ -1020,7 +1040,10 @@ Please analyze the following code:
         if open_brackets > 0:
             json_str += "]" * open_brackets
 
-        return json.loads(json_str)
+        parsed = json.loads(json_str)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object")
+        return parsed
 
     def _fix_truncated_json(self, text: str) -> dict[str, Any]:
         """修复截断的JSON"""
@@ -1042,7 +1065,10 @@ Please analyze the following code:
 
         # 修复格式
         json_str = re.sub(r",(\s*[}\]])", r"\1", json_str)
-        return json.loads(json_str)
+        parsed = json.loads(json_str)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object")
+        return parsed
 
     def _repair_json_with_library(self, text: str) -> dict[str, Any]:
         """使用 json-repair 库修复损坏的 JSON（兜底方案）"""
@@ -1364,7 +1390,7 @@ Please analyze the following code:
         language: str,
         rule_set_id: str | None = None,
         prompt_template_id: str | None = None,
-        db_session=None,
+        db_session: Any = None,
         use_default_template: bool = True,
         cross_file_context: str | None = None,
     ) -> dict[str, Any]:
@@ -1388,11 +1414,11 @@ Please analyze the following code:
 
     async def prepare_code_analysis(
         self,
-        db_session,
+        db_session: Any,
         rule_set_id: str | None = None,
         prompt_template_id: str | None = None,
         use_default_template: bool = True,
-    ) -> Callable[[str, str], Awaitable[dict[str, Any]]]:
+    ) -> CodeAnalyzer:
         """Resolve templates and rules once. The returned analyzer holds no ORM objects."""
         custom_prompt = None
         rules = None

@@ -536,7 +536,7 @@ class PromptCacheManager:
         cache_creation_input_tokens: int = 0,
         cache_read_input_tokens: int = 0,
         total_input_tokens: int = 0,
-    ):
+    ) -> None:
         """
         更新缓存统计
 
