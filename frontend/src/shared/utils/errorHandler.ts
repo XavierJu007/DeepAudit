@@ -3,9 +3,9 @@
  * 提供统一的错误处理和用户反馈机制
  */
 
-import i18n from "@/i18n";
 import { toast } from 'sonner';
-import { logger, LogCategory } from './logger';
+import i18n from "@/i18n";
+import { LogCategory, logger } from './logger';
 import { sanitizeLogData } from './logRedaction';
 import { extractApiErrorDetail } from './utils';
 
@@ -20,12 +20,41 @@ export enum ErrorType {
   UNKNOWN = 'UNKNOWN',
 }
 
+export interface ErrorHandlerOptions<T> {
+  silent?: boolean;
+  fallback?: T;
+}
+
+interface AxiosLikeError {
+  isAxiosError?: boolean;
+  message?: string;
+  stack?: string;
+  response?: {
+    status?: number;
+    data?: unknown;
+  };
+}
+
+function isAxiosLikeError(error: unknown): error is AxiosLikeError {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (Boolean((error as AxiosLikeError).isAxiosError) || Boolean((error as AxiosLikeError).response))
+  );
+}
+
+function isAppError(error: unknown): error is AppError {
+  if (typeof error !== 'object' || error === null || !('type' in error)) return false;
+  const candidate = (error as { type?: unknown }).type;
+  return typeof candidate === 'string' && Object.values(ErrorType).includes(candidate as ErrorType);
+}
+
 export interface AppError {
   type: ErrorType;
   message: string;
-  originalError?: any;
+  originalError?: unknown;
   code?: string | number;
-  details?: any;
+  details?: unknown;
   timestamp: number;
 }
 
@@ -33,20 +62,24 @@ class ErrorHandler {
   /**
    * 处理错误并显示用户友好的提示
    */
-  handle(error: any, context?: string): AppError {
+  handle(error: unknown, context?: string): AppError {
     const appError = this.logError(error, context);
     this.showErrorToast(appError, context);
     return appError;
   }
 
-  private logError(error: any, context?: string): AppError {
+  private logError(error: unknown, context?: string): AppError {
     const parsed = this.parseError(error);
-    const http = error?.isAxiosError || error?.response;
+    const http = isAxiosLikeError(error);
+    const stack =
+      !http && typeof error === 'object' && error !== null && 'stack' in error && typeof error.stack === 'string'
+        ? error.stack
+        : undefined;
     logger.error(
       LogCategory.SYSTEM,
       `${context ? `[${context}] ` : ''}${http ? error.message || parsed.type : parsed.message}`,
       { type: parsed.type, code: parsed.code, error: sanitizeLogData(error) },
-      http ? undefined : error?.stack
+      stack
     );
     return parsed;
   }
@@ -54,11 +87,11 @@ class ErrorHandler {
   /**
    * 解析错误对象
    */
-  private parseError(error: any): AppError {
+  private parseError(error: unknown): AppError {
     const timestamp = Date.now();
 
     // Axios错误
-    if (error?.isAxiosError || error?.response) {
+    if (isAxiosLikeError(error)) {
       return this.parseAxiosError(error, timestamp);
     }
 
@@ -73,7 +106,7 @@ class ErrorHandler {
     }
 
     // 自定义AppError
-    if (error?.type && Object.values(ErrorType).includes(error.type)) {
+    if (isAppError(error)) {
       return { ...error, timestamp };
     }
 
@@ -99,7 +132,7 @@ class ErrorHandler {
   /**
    * 解析Axios错误
    */
-  private parseAxiosError(error: any, timestamp: number): AppError {
+  private parseAxiosError(error: AxiosLikeError, timestamp: number): AppError {
     const response = error.response;
     const status = response?.status;
 
@@ -228,7 +261,8 @@ class ErrorHandler {
     console.log('消息:', sanitizeLogData(error.message));
     console.log('代码:', error.code);
     console.log('时间:', new Date(error.timestamp).toLocaleString());
-    if (error.details && !error.originalError?.response) {
+    const hasResponse = isAxiosLikeError(error.originalError) && Boolean(error.originalError.response);
+    if (error.details && !hasResponse) {
       console.log('详情:', sanitizeLogData(error.details));
     }
     if (error.originalError) {
@@ -240,7 +274,7 @@ class ErrorHandler {
   /**
    * 创建错误
    */
-  createError(type: ErrorType, message: string, details?: any): AppError {
+  createError(type: ErrorType, message: string, details?: unknown): AppError {
     return {
       type,
       message,
@@ -255,10 +289,7 @@ class ErrorHandler {
   async wrap<T>(
     fn: () => Promise<T>,
     context?: string,
-    options?: {
-      silent?: boolean;
-      fallback?: T;
-    }
+    options?: ErrorHandlerOptions<T>
   ): Promise<T | undefined> {
     try {
       return await fn();
@@ -278,10 +309,7 @@ class ErrorHandler {
   wrapSync<T>(
     fn: () => T,
     context?: string,
-    options?: {
-      silent?: boolean;
-      fallback?: T;
-    }
+    options?: ErrorHandlerOptions<T>
   ): T | undefined {
     try {
       return fn();
@@ -300,8 +328,8 @@ class ErrorHandler {
 export const errorHandler = new ErrorHandler();
 
 // 便捷函数
-export const handleError = (error: any, context?: string) => errorHandler.handle(error, context);
-export const wrapAsync = <T>(fn: () => Promise<T>, context?: string, options?: any) => 
+export const handleError = (error: unknown, context?: string) => errorHandler.handle(error, context);
+export const wrapAsync = <T>(fn: () => Promise<T>, context?: string, options?: ErrorHandlerOptions<T>) => 
   errorHandler.wrap(fn, context, options);
-export const wrapSync = <T>(fn: () => T, context?: string, options?: any) => 
+export const wrapSync = <T>(fn: () => T, context?: string, options?: ErrorHandlerOptions<T>) => 
   errorHandler.wrapSync(fn, context, options);

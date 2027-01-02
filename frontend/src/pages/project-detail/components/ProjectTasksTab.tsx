@@ -1,11 +1,9 @@
+import { Activity, FileText, Play } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
-import { FileText, Play, Activity } from "lucide-react";
-
-import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import type { AuditTask } from "@/shared/types";
 import type { UnifiedTask } from "@/shared/types";
 
 export function ProjectTasksTab(props: {
@@ -37,12 +35,11 @@ export function ProjectTasksTab(props: {
       {unifiedTasks.length > 0 ? (
         <div className="space-y-4">
           {unifiedTasks.map((wrappedTask) => {
-            const isAuditTask = wrappedTask.kind === "audit";
-            const task: any = wrappedTask.task as any;
+            const task = wrappedTask.task;
 
-            const issueCount = isAuditTask ? (task.issues_count ?? 0) : (task.findings_count ?? 0);
+            const issueCount = wrappedTask.kind === "audit" ? (wrappedTask.task.issues_count ?? 0) : (wrappedTask.task.findings_count ?? 0);
             const totalFiles = task.total_files ?? 0;
-            const totalLines = task.total_lines ?? "-";
+            const totalLines = wrappedTask.kind === "audit" ? (wrappedTask.task.total_lines ?? "-") : "-";
             const qualityScore = typeof task.quality_score === "number" ? task.quality_score : 0;
 
             return (
@@ -63,8 +60,8 @@ export function ProjectTasksTab(props: {
                     </div>
                     <div>
                       <h4 className="font-bold text-foreground uppercase">
-                        {isAuditTask
-                          ? ((task as AuditTask).task_type === "repository" ? translate("common:auditTasks") : translate("common:instantAnalysisTask"))
+                        {wrappedTask.kind === "audit"
+                          ? (wrappedTask.task.task_type === "repository" ? translate("common:auditTasks") : translate("common:instantAnalysisTask"))
                           : translate("projects:agentAuditTasks")}
                       </h4>
                       <p className="text-sm text-muted-foreground font-mono">{translate("projects:createdOn")} {formatDate(task.created_at)}</p>
@@ -89,7 +86,7 @@ export function ProjectTasksTab(props: {
                   </div>
                   <div className="text-center p-3 bg-muted rounded-lg border border-border">
                     <p className="text-2xl font-bold text-amber-400">{issueCount}</p>
-                    <p className="text-xs text-muted-foreground uppercase">{isAuditTask ? translate("common:issuesFound") : translate("projects:vulnerabilitiesFound")}</p>
+                    <p className="text-xs text-muted-foreground uppercase">{wrappedTask.kind === "audit" ? translate("common:issuesFound") : translate("projects:vulnerabilitiesFound")}</p>
                   </div>
                   <div className="text-center p-3 bg-muted rounded-lg border border-border">
                     <p className="text-2xl font-bold text-primary">{qualityScore.toFixed(1)}</p>
@@ -108,7 +105,7 @@ export function ProjectTasksTab(props: {
                 )}
 
                 <div className="flex justify-end space-x-2 pt-4 border-t border-border">
-                  <Link to={isAuditTask ? `/tasks/${task.id}` : `/agent-audit/${task.id}`}>
+                  <Link to={wrappedTask.kind === "audit" ? `/tasks/${task.id}` : `/agent-audit/${task.id}`}>
                     <Button variant="outline" size="sm" className="cyber-btn-outline">
                       <FileText className="w-4 h-4 mr-2" />
                       {translate("common:viewDetails")}

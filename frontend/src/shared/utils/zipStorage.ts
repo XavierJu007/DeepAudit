@@ -51,11 +51,15 @@ export async function uploadZipFile(projectId: string, file: File): Promise<{
       original_filename: response.data.original_filename,
       file_size: response.data.file_size,
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Could not upload ZIP file:', error);
+    const responseData =
+      typeof error === 'object' && error !== null && 'response' in error
+        ? (error as { response?: { data?: unknown } }).response?.data
+        : undefined;
     return {
       success: false,
-      message: extractApiErrorDetail(error?.response?.data) || i18n.t("common:uploadFailed"),
+      message: extractApiErrorDetail(responseData) || i18n.t("common:uploadFailed"),
     };
   }
 }

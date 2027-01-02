@@ -71,7 +71,7 @@ export function useCreateProjectForm(onProjectsChanged: () => void) {
       await api.createProject({
         ...createForm,
         repository_type: createPlatform,
-      } as any);
+      });
 
       import("@/shared/utils/logger").then(({ logger }) => {
         logger.logUserAction("Create project", {
@@ -139,7 +139,7 @@ export function useCreateProjectForm(onProjectsChanged: () => void) {
         source_type: "zip",
         repository_type: "other",
         repository_url: undefined,
-      } as any);
+      });
 
       const uploadResult = await uploadZipFile(project.id, selectedFile);
       if (!uploadResult.success) {
@@ -168,11 +168,11 @@ export function useCreateProjectForm(onProjectsChanged: () => void) {
         description: translate("projects:zipSavedTheProjectIsReadyToAudit"),
         duration: 4000,
       });
-    } catch (error: any) {
+    } catch (error: unknown) {
       import("@/shared/utils/errorHandler").then(({ handleError }) => {
         handleError(error, translate("projects:couldNotUploadZip"));
       });
-      const errorMessage = error?.message || translate("common:unknownError");
+      const errorMessage = error instanceof Error ? error.message : translate("common:unknownError");
       toast.error(translate("projects:uploadFailed", { errorMessage }));
     } finally {
       clearProgressInterval();

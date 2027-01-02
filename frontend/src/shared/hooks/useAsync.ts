@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { type DependencyList, useCallback, useEffect, useRef, useState } from 'react';
 
 interface AsyncState<T> {
   data: T | null;
@@ -8,7 +8,7 @@ interface AsyncState<T> {
 
 export function useAsync<T>(
   asyncFunction: () => Promise<T>,
-  dependencies: any[] = []
+  dependencies: DependencyList = []
 ): AsyncState<T> & { refetch: () => Promise<void> } {
   const [state, setState] = useState<AsyncState<T>>({
     data: null,
@@ -55,7 +55,7 @@ export function useAsync<T>(
   return { ...state, refetch };
 }
 
-export function useAsyncCallback<T extends any[], R>(
+export function useAsyncCallback<T extends unknown[], R>(
   asyncFunction: (...args: T) => Promise<R>
 ): [(...args: T) => Promise<void>, AsyncState<R>] {
   const [state, setState] = useState<AsyncState<R>>({

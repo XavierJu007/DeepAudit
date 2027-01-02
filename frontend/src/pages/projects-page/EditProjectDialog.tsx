@@ -150,7 +150,10 @@ export function EditProjectDialog({
                   </Label>
                   <Select
                     value={editForm.repository_type}
-                    onValueChange={(value: any) => setEditForm({ ...editForm, repository_type: value })}
+                    onValueChange={(value) => {
+                      const platform = REPOSITORY_PLATFORMS.find((p) => p.value === value)?.value;
+                      if (platform) setEditForm({ ...editForm, repository_type: platform });
+                    }}
                   >
                     <SelectTrigger id="edit-repo-type" className="cyber-input mt-1">
                       <SelectValue />

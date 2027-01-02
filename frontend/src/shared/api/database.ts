@@ -1,3 +1,17 @@
+import { isAxiosError } from "axios";
+import { uiLocale } from "@/i18n";
+import type {
+  AuditIssue,
+  AuditTask,
+  CodeAnalysisResult,
+  CreateAuditTaskForm, 
+  CreateProjectForm,
+  FindingReview,
+  InstantAnalysis,
+  Project,
+  ProjectScope,
+  UsageSummary
+} from "../types/index";
 import type {
   EndpointAllowlistResponse,
   FetchModelsRequest,
@@ -8,21 +22,7 @@ import type {
   UserConfigResponse,
   UserConfigUpdate,
 } from "./llmConfig";
-import { isAxiosError } from "axios";
-import { uiLocale } from "@/i18n";
 import { apiClient } from "./serverClient";
-import type {
-  Project,
-  ProjectScope,
-  AuditTask,
-  AuditIssue,
-  FindingReview,
-  UsageSummary,
-  InstantAnalysis,
-  CodeAnalysisResult,
-  CreateProjectForm,
-  CreateAuditTaskForm
-} from "../types/index";
 
 export type InstantAuditDomain = "security" | "quality" | "performance" | "all";
 
@@ -407,7 +407,7 @@ export const api = {
   async exportDatabase(): Promise<{
     export_date: string;
     user_id: string;
-    data: any;
+    data: unknown;
   }> {
     const res = await apiClient.get('/database/export');
     return res.data;

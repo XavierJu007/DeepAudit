@@ -3,13 +3,25 @@
  * Two-column theme theater with interactive stage and optical authentication card
  */
 
-import { useState, useEffect, type FormEvent } from "react";
+import { ArrowUpRight, Lock, Scale, User } from "lucide-react";
 import { useTheme } from "next-themes";
+import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { Lock, User, Scale, ArrowUpRight } from "lucide-react";
-import { useAuth } from "@/shared/context/AuthContext";
+import {
+  ShadowLensLogo,
+  ShadowLensWordmark,
+} from "@/assets/brand/ShadowLensLogo";
+import { LegalNoticeDialog } from "@/components/legal/LegalNoticeDialog";
+import { AuthThemeStage } from "@/components/theme/AuthThemeStage";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { LanguageToggle } from "@/components/ui/language-toggle";
+import { SfxToggle } from "@/components/ui/sfx-toggle";
+import { ThemeToggleCompact } from "@/components/ui/theme-toggle";
 import { apiClient, safeReturnTo } from "@/shared/api/serverClient";
 import { useBranding } from "@/shared/config/branding";
 import {
@@ -17,20 +29,8 @@ import {
   normalizeTheme,
   type ThemeName,
 } from "@/shared/config/themes";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Checkbox } from "@/components/ui/checkbox";
-import { LanguageToggle } from "@/components/ui/language-toggle";
-import { SfxToggle } from "@/components/ui/sfx-toggle";
-import { ThemeToggleCompact } from "@/components/ui/theme-toggle";
-import { AuthThemeStage } from "@/components/theme/AuthThemeStage";
+import { useAuth } from "@/shared/context/AuthContext";
 import { cn } from "@/shared/utils/utils";
-import {
-  ShadowLensLogo,
-  ShadowLensWordmark,
-} from "@/assets/brand/ShadowLensLogo";
-import { LegalNoticeDialog } from "@/components/legal/LegalNoticeDialog";
 import { version } from "../../package.json";
 
 function CardRegistrationMarks() {
@@ -132,18 +132,36 @@ export default function Login() {
         return;
       }
       toast.success(translate("auth:signedIn"));
-    } catch (error: any) {
-      const detail = error.response?.data?.detail;
+    } catch (error: unknown) {
+      const detail =
+        typeof error === "object" && error !== null && "response" in error
+          ? (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+          : undefined;
       if (Array.isArray(detail)) {
         const messages = detail
-          .map((err: any) => err.msg || err.message || JSON.stringify(err))
+          .map((err: unknown) => {
+            if (typeof err === "object" && err !== null) {
+              const record = err as { msg?: unknown; message?: unknown };
+              if (record.msg) return String(record.msg);
+              if (record.message) return String(record.message);
+            }
+            return JSON.stringify(err);
+          })
           .join("; ");
         toast.error(messages || translate("auth:signInFailed"));
       } else if (detail && typeof detail === "object") {
-        toast.error(detail.msg || detail.message || JSON.stringify(detail));
+        const record = detail as { msg?: unknown; message?: unknown };
+        toast.error(
+          record.msg
+            ? String(record.msg)
+            : record.message
+              ? String(record.message)
+              : JSON.stringify(detail)
+        );
       } else {
         toast.error(
-          detail || translate("auth:signInFailedCheckYourEmailAndPassword")
+          (typeof detail === "string" && detail) ||
+            translate("auth:signInFailedCheckYourEmailAndPassword")
         );
       }
     } finally {

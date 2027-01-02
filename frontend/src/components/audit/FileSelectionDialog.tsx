@@ -3,41 +3,39 @@
  * Cyberpunk Terminal Aesthetic
  */
 
+import {
+    CheckSquare,
+    ChevronDown,
+    ChevronRight,
+    File,
+    FileCode,
+    FileJson,
+    FileText,
+    Filter,
+    Folder,
+    FolderOpen,
+    RefreshCw,
+    RotateCcw,
+    Search,
+    Square,
+    Terminal,
+} from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
     Dialog,
     DialogContent,
+    DialogFooter,
     DialogHeader,
     DialogTitle,
-    DialogFooter,
 } from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Badge } from "@/components/ui/badge";
 import { ThemedSelect } from "@/components/ui/ThemedSelect";
-import {
-    Search,
-    FileText,
-    CheckSquare,
-    Square,
-    FolderOpen,
-    Folder,
-    ChevronRight,
-    ChevronDown,
-    FileCode,
-    FileJson,
-    File,
-    Filter,
-    RotateCcw,
-    RefreshCw,
-    Terminal,
-    ChevronsUpDown,
-    ChevronsDownUp,
-} from "lucide-react";
 import { api } from "@/shared/config/database";
-import { toast } from "sonner";
 
 interface FileSelectionDialogProps {
     open: boolean;

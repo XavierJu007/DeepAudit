@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 
 export function useDebounce<T>(value: T, delay: number): T {
   const [debouncedValue, setDebouncedValue] = useState<T>(value);
@@ -16,13 +16,13 @@ export function useDebounce<T>(value: T, delay: number): T {
   return debouncedValue;
 }
 
-export function useDebouncedCallback<T extends (...args: any[]) => any>(
+export function useDebouncedCallback<T extends (...args: never[]) => unknown>(
   callback: T,
   delay: number
 ): T {
   const [debounceTimer, setDebounceTimer] = useState<NodeJS.Timeout>();
 
-  const debouncedCallback = ((...args: any[]) => {
+  const debouncedCallback = ((...args: Parameters<T>) => {
     if (debounceTimer) {
       clearTimeout(debounceTimer);
     }

@@ -2,12 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { cancelAgentTask, type AgentFinding, type AgentTask } from "@/shared/api/agentTasks";
+import { type AgentFinding, type AgentTask, cancelAgentTask } from "@/shared/api/agentTasks";
 import { apiClient } from "@/shared/api/serverClient";
 import { api } from "@/shared/config/database";
-import type { AuditTask } from "@/shared/types";
+import type { AuditIssue, AuditTask } from "@/shared/types";
 
 import { fetchAllAgentFindings, fetchAllAgentTasks, ZOMBIE_TIMEOUT } from "./taskUtils";
+
+function getAxiosErrorDetail(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("response" in error)) return undefined;
+  const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+  return typeof detail === "string" && detail ? detail : undefined;
+}
 
 export function useAuditTasksData() {
   const { t: translate } = useTranslation();
@@ -26,7 +32,7 @@ export function useAuditTasksData() {
   const [exportingTaskId, setExportingTaskId] = useState<string | null>(null);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportTask, setExportTask] = useState<AuditTask | null>(null);
-  const [exportIssues, setExportIssues] = useState<any[]>([]);
+  const [exportIssues, setExportIssues] = useState<AuditIssue[]>([]);
   // Agent 任务导出对话框状态
   const [showAgentExportDialog, setShowAgentExportDialog] = useState(false);
   const [exportAgentTask, setExportAgentTask] = useState<AgentTask | null>(null);
@@ -76,9 +82,9 @@ export function useAuditTasksData() {
       await api.cancelAuditTask(taskId);
       toast.success(translate("common:taskCancelled"));
       await loadTasks();
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Could not cancel task:", error);
-      toast.error(error?.response?.data?.detail || translate("audit:couldNotCancelTask"));
+      toast.error(getAxiosErrorDetail(error) || translate("audit:couldNotCancelTask"));
     } finally {
       setCancellingTaskId(null);
     }
@@ -93,9 +99,9 @@ export function useAuditTasksData() {
       toast.success(translate("audit:agentTaskCancelled"));
       // 取消后刷新列表，不使用静默模式以显示最新状态
       await loadAgentTasks(false);
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Could not cancel agent task:", error);
-      toast.error(error?.response?.data?.detail || translate("audit:couldNotCancelAgentTask"));
+      toast.error(getAxiosErrorDetail(error) || translate("audit:couldNotCancelAgentTask"));
     } finally {
       setCancellingAgentTaskId(null);
     }
@@ -110,7 +116,7 @@ export function useAuditTasksData() {
       setExportTask(task);
       setExportIssues(issuesResponse.data || []);
       setShowExportDialog(true);
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Could not load issues:", error);
       toast.error(translate("audit:couldNotLoadIssues"));
     } finally {
@@ -127,7 +133,7 @@ export function useAuditTasksData() {
       setExportAgentTask(task);
       setExportAgentFindings(findings);
       setShowAgentExportDialog(true);
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Could not load findings:", error);
       toast.error(translate("audit:couldNotLoadAuditResults"));
     } finally {

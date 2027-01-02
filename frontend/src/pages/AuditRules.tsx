@@ -3,53 +3,53 @@
  * Cyberpunk Terminal Aesthetic
  */
 
-import { useTranslation } from "react-i18next";
-import i18n from "@/i18n";
-import { useState, useEffect } from 'react';
-import { useAuth } from '@/shared/context/AuthContext';
-import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/switch';
-import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import { Label } from '@/components/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { toast } from 'sonner';
 import {
-  Plus,
-  Trash2,
-  Edit,
-  Download,
-  Upload,
-  Shield,
+  Activity,
   Bug,
-  Zap,
-  Code,
-  Settings,
+  CheckCircle,
   ChevronDown,
   ChevronRight,
+  Code,
+  Download,
+  Edit,
   ExternalLink,
-  Activity,
-  CheckCircle,
+  Plus,
+  Settings,
+  Shield,
   Terminal,
+  Trash2,
+  Upload,
+  Zap,
 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useTranslation } from "react-i18next";
+import { toast } from 'sonner';
+import OfflineVulnDbPanel from '@/components/rules/OfflineVulnDbPanel';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import i18n from "@/i18n";
 import {
-  getRuleSets,
+  type AuditRule,
+  type AuditRuleCreate,
+  type AuditRuleSet,
+  type AuditRuleSetCreate,
+  addRuleToSet,
   createRuleSet,
-  updateRuleSet,
+  deleteRule,
   deleteRuleSet,
   exportRuleSet,
+  getRuleSets,
   importRuleSet,
-  addRuleToSet,
-  updateRule,
-  deleteRule,
   toggleRule,
-  type AuditRuleSet,
-  type AuditRule,
-  type AuditRuleSetCreate,
-  type AuditRuleCreate,
+  updateRule,
+  updateRuleSet,
 } from '@/shared/api/rules';
-import OfflineVulnDbPanel from '@/components/rules/OfflineVulnDbPanel';
+import { useAuth } from '@/shared/context/AuthContext';
 import { cn } from '@/shared/utils/utils';
 
 const CATEGORIES = [
@@ -162,7 +162,7 @@ export default function AuditRules() {
       await deleteRuleSet(id);
       toast.success(translate("common:deleted"));
       loadRuleSets();
-    } catch (error: any) { toast.error(error.message || translate("common:couldNotDelete")); }
+    } catch (error: unknown) { toast.error((error instanceof Error && error.message) || translate("common:couldNotDelete")); }
   };
 
   const handleExport = async (ruleSet: AuditRuleSet) => {
@@ -184,7 +184,7 @@ export default function AuditRules() {
       setShowImportDialog(false);
       setImportJson('');
       loadRuleSets();
-    } catch (error: any) { toast.error(error.message || translate("rulesPrompts:importFailed")); }
+    } catch (error: unknown) { toast.error((error instanceof Error && error.message) || translate("rulesPrompts:importFailed")); }
   };
 
   const handleAddRule = async () => {

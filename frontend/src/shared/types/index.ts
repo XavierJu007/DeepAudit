@@ -1,5 +1,5 @@
-import type { HistoricalReview } from "@/shared/api/researchWorkbench";
 import type { ProjectCodeStats } from "@/shared/api/projects";
+import type { HistoricalReview } from "@/shared/api/researchWorkbench";
 import type { AUDIT_ISSUE_STATUSES } from "@/shared/constants";
 
 // 通用选项接口
@@ -374,7 +374,7 @@ export interface Notification {
   type: 'task_completed' | 'task_failed' | 'new_issue' | 'issue_resolved';
   title: string;
   message: string;
-  data?: any;
+  data?: unknown;
   read: boolean;
   created_at: string;
 }

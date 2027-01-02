@@ -3,18 +3,18 @@
  * Cyberpunk Terminal Aesthetic
  */
 
-import { uiLocale } from "@/i18n";
-import { useTranslation } from "react-i18next";
-import { useEffect, useRef, useState, useCallback } from "react";
-import { Dialog, DialogOverlay, DialogPortal } from "@/components/ui/dialog";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { Terminal, X as XIcon, Activity, Cpu, HardDrive, AlertTriangle, CheckCircle2 } from "lucide-react";
-import { cn, calculateTaskProgress } from "@/shared/utils/utils";
 import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { Activity, AlertTriangle, CheckCircle2, Cpu, HardDrive, Terminal, X as XIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogOverlay, DialogPortal } from "@/components/ui/dialog";
+import { uiLocale } from "@/i18n";
 import type { ProjectSourceType } from "@/shared/types";
+import { calculateTaskProgress, cn } from "@/shared/utils/utils";
 import { version } from "../../../package.json";
 
 interface TerminalProgressDialogProps {
@@ -121,7 +121,6 @@ export default function TerminalProgressDialog({
     };
 
     // 自动滚动到底部
-    // biome-ignore lint/correctness/useExhaustiveDependencies: We want to scroll when logs change
     useEffect(() => {
         logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }, [logs]);

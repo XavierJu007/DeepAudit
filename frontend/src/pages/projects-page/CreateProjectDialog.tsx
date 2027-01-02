@@ -169,7 +169,10 @@ export function CreateProjectDialog({
                   </Label>
                   <Select
                     value={createPlatform}
-                    onValueChange={(value: any) => setCreateForm({ ...createForm, repository_type: value })}
+                    onValueChange={(value) => {
+                      const platform = REPOSITORY_PLATFORMS.find((p) => p.value === value)?.value;
+                      if (platform) setCreateForm({ ...createForm, repository_type: platform });
+                    }}
                   >
                     <SelectTrigger id="repository_type" className="cyber-input">
                       <SelectValue />

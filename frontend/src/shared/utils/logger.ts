@@ -31,7 +31,7 @@ export interface LogEntry {
     level: LogLevel;
     category: LogCategory;
     message: string;
-    data?: any;
+    data?: unknown;
     stack?: string;
     userAgent?: string;
     url?: string;
@@ -93,7 +93,7 @@ class Logger {
         const originalError = console.error;
 
         // 只拦截错误，不拦截警告
-        console.error = (...args: any[]) => {
+        console.error = (...args: unknown[]) => {
             const safeArgs = sanitizeLogData(args) as unknown[];
             originalError.apply(console, safeArgs);
             // 过滤掉一些常见的无关错误
@@ -151,7 +151,7 @@ class Logger {
         level: LogLevel,
         category: LogCategory,
         message: string,
-        data?: any,
+        data?: unknown,
         stack?: string
     ) {
         if (!this.isEnabled) return;
@@ -222,37 +222,37 @@ class Logger {
     /**
      * 便捷方法
      */
-    debug(category: LogCategory, message: string, data?: any) {
+    debug(category: LogCategory, message: string, data?: unknown) {
         this.log(LogLevel.DEBUG, category, message, data);
     }
 
-    info(category: LogCategory, message: string, data?: any) {
+    info(category: LogCategory, message: string, data?: unknown) {
         this.log(LogLevel.INFO, category, message, data);
     }
 
-    warn(category: LogCategory, message: string, data?: any) {
+    warn(category: LogCategory, message: string, data?: unknown) {
         this.log(LogLevel.WARN, category, message, data);
     }
 
-    error(category: LogCategory, message: string, data?: any, stack?: string) {
+    error(category: LogCategory, message: string, data?: unknown, stack?: string) {
         this.log(LogLevel.ERROR, category, message, data, stack);
     }
 
-    fatal(category: LogCategory, message: string, data?: any, stack?: string) {
+    fatal(category: LogCategory, message: string, data?: unknown, stack?: string) {
         this.log(LogLevel.FATAL, category, message, data, stack);
     }
 
     /**
      * 记录用户操作
      */
-    logUserAction(action: string, details?: any) {
+    logUserAction(action: string, details?: unknown) {
         this.info(LogCategory.USER_ACTION, action, details);
     }
 
     /**
      * 记录API调用
      */
-    logApiCall(method: string, url: string, status?: number, duration?: number, error?: any) {
+    logApiCall(method: string, url: string, status?: number, duration?: number, error?: unknown) {
         const level = error ? LogLevel.ERROR : LogLevel.INFO;
         const endpoint = sanitizeLogUrl(url);
         this.log(level, LogCategory.API_CALL, `${method} ${endpoint}`, {

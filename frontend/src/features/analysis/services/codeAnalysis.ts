@@ -1,7 +1,7 @@
 import i18n from "@/i18n";
-import type { CodeAnalysisResult } from "@/shared/types";
 import { apiClient } from "@/shared/api/serverClient";
 import { SUPPORTED_LANGUAGES } from '@/shared/constants';
+import type { CodeAnalysisResult } from "@/shared/types";
 
 export class CodeAnalysisEngine {
   static getSupportedLanguages(): string[] {
@@ -16,9 +16,13 @@ export class CodeAnalysisEngine {
         prompt_template_id: promptTemplateId || undefined,
       });
       return response.data;
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('Analysis failed:', error);
-      throw new Error(error.response?.data?.detail || i18n.t("common:uiAnalysisFailed"));
+      const detail =
+        typeof error === 'object' && error !== null && 'response' in error
+          ? (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+          : undefined;
+      throw new Error((typeof detail === 'string' && detail) || i18n.t("common:uiAnalysisFailed"));
     }
   }
 }
