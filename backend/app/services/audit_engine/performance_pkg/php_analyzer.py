@@ -114,14 +114,13 @@ class _Ctx:
         self.out.append(_io_in_loop_finding(self.rel, s, e, self.fn, d, k))
 
     def args(self, op: int, cp: int) -> list[tuple[int, int]]:
-        res, cur, k, d = [], op + 1, op + 1, 0
+        res, cur, k = [], op + 1, op + 1
         while k < cp:
             tk = self.toks[k][1]
-            if tk == "(" and k in self.mp:
+            if tk in {"(", "[", "{"} and k in self.mp:
                 k = self.mp[k] + 1
                 continue
-            d += 1 if tk in {"[", "{"} else (-1 if tk in {"]", "}"} and d > 0 else 0)
-            if tk == "," and d == 0:
+            if tk == ",":
                 res.append((cur, k))
                 cur = k + 1
             k += 1
@@ -203,8 +202,8 @@ def _lex_php(source: str) -> tuple[str, dict[int, str]]:
             end_pos = e
         else:
             hd = m.group("hd_sq") or m.group("hd_dq") or m.group("hd_b") or ""
-            cm = re.search(rf"(?m)^[ \t]*{re.escape(hd)}(?=[;,\)\s]|$)", source[e:])
-            end_pos, body = (e + cm.end(), source[e : e + cm.start()]) if cm else (n, source[e:n])
+            cm = re.compile(rf"(?m)^[ \t]*{re.escape(hd)}(?=[;,\)\s]|$)").search(source, e)
+            end_pos, body = (cm.end(), source[e : cm.start()]) if cm else (n, source[e:n])
             strs[s] = body if m.group("hd_sq") else _DQ_ESC.sub(lambda x: _DQ_MAP[x.group(1)], body)
         seg = source[s + 1 : end_pos]
         out.append('"' + (" " * len(seg) if "\n" not in seg else _bl(" ", seg)))
@@ -223,10 +222,8 @@ def _extract_pcre(raw_pat: str) -> str:
         idx -= 1
     if idx <= 0 or s[idx] != close_d:
         return s
-    k = idx - 1
-    while k > 0 and s[k] == "\\":
-        k -= 1
-    return s if (idx - 1 - k) % 2 == 1 else s[1:idx]
+    bs = len(s[:idx]) - len(s[:idx].rstrip("\\"))
+    return s if bs % 2 == 1 else s[1:idx]
 
 
 def _check_static(ctx: _Ctx, idx: int) -> None:
@@ -342,12 +339,13 @@ def _analyze_php(rel_path: str, source: str) -> list[dict[str, Any]]:
     ]
     if not toks:
         return []
-    mp, p_stk = {}, []
+    mp: dict[int, int] = {}
+    b_stk: list[tuple[str, int]] = []
     for idx, tk in enumerate(toks):
-        if tk[1] == "(":
-            p_stk.append(idx)
-        elif tk[1] == ")" and p_stk:
-            mp[p_stk.pop()] = idx
+        if tk[1] in {"(", "[", "{"}:
+            b_stk.append((_PCRE_PAIRS[tk[1]], idx))
+        elif tk[1] in {")", "]", "}"} and b_stk and b_stk[-1][0] == tk[1]:
+            mp[b_stk.pop()[1]] = idx
     lns = [0] + [m.start() + 1 for m in re.finditer("\n", source)]
     ctx = _Ctx(rel_path, toks, strs, mp, lns, {}, [])
     stk: list[tuple[str, bool, str | None, int]] = []
@@ -398,7 +396,7 @@ def _analyze_php(rel_path: str, source: str) -> list[dict[str, Any]]:
                     pend_fn = toks[i + 1][1]
                 continue
             if low in {"for", "foreach", "while"}:
-                if not (low == "while" and was_do) and i + 1 in mp:
+                if not (low == "while" and was_do) and i + 1 in mp and toks[i + 1][1] == "(":
                     lp_starts[mp[i + 1] + 1] = False
                 continue
             if low == "do":
@@ -412,8 +410,7 @@ def _analyze_php(rel_path: str, source: str) -> list[dict[str, Any]]:
                         break
                 continue
         if kind == "var" and i + 2 < n and toks[i + 1][1] == "=":
-            v = strs.get(toks[i + 2][2], "") if toks[i + 2][0] == "str" else ""
-            if toks[i + 2][0] == "str" and len(v) <= 2048:
+            if toks[i + 2][0] == "str" and len(v := strs.get(toks[i + 2][2], "")) <= 2048:
                 ctx.vars[text] = v
             else:
                 ctx.vars.pop(text, None)
@@ -440,11 +437,12 @@ def _analyze_php(rel_path: str, source: str) -> list[dict[str, Any]]:
                     remediation="Accumulate fragments in an array ($parts[] = ...) and join once with implode() after the loop.",
                 )
             )
-        elif kind == "ident" and i + 2 < n and toks[i + 1][1] == "::":
-            _check_static(ctx, i)
-        elif kind == "var" and i + 2 < n and toks[i + 1][1] in {"->", "?->"}:
-            _check_instance(ctx, i)
-        elif kind == "ident" and i + 1 < n and toks[i + 1][1] == "(":
-            if prev not in {"->", "?->", "::", "function", "new"}:
+        elif i + 1 < n and prev not in {"::", "->", "?->"}:
+            nxt = toks[i + 1][1]
+            if kind == "ident" and i + 2 < n and nxt == "::":
+                _check_static(ctx, i)
+            elif kind == "var" and i + 2 < n and nxt in {"->", "?->"}:
+                _check_instance(ctx, i)
+            elif kind == "ident" and nxt == "(" and prev not in {"function", "new"}:
                 _check_func(ctx, i)
     return ctx.out

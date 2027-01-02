@@ -297,6 +297,9 @@ function cleanHandler(
         ),
         ("huge_commented_file", "<?php\n" + "// User::all(); curl_exec($c); $s .= $x;\n" * 1650),
         ("huge_backslashes", "<?php " + "\\" * 65536),
+        ("huge_static_chain", "<?php " + "A::" * 21846 + "x;"),
+        ("many_tiny_heredocs", "<?php\n" + "$s = <<<A\nA;\n" * 5100),
+        ("nested_preg_brackets", "<?php " + "preg_match([" * 4700 + "'a'" + "])" * 4700 + ";"),
     ],
 )
 def test_php_64kb_adversarial_inputs_linear_time(name: str, payload: str) -> None:
