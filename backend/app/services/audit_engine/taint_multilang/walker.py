@@ -7,7 +7,6 @@ from collections.abc import Sequence
 
 from tree_sitter import Node
 
-from ..interproc_dispatch import canonicalize_access_path
 from . import ast_helpers as _ah
 from . import models as _m
 from . import sink_tables as _st
@@ -42,6 +41,12 @@ _RUST_TAIL_SKIP = _sg._fs(
     "expression_statement let_declaration return_statement return_expression "
     "if_expression match_expression unsafe_block"
 )
+
+
+def _member_recv(node: Node) -> Node | None:
+    cf = node.child_by_field_name
+    kn = node.named_children[0] if node.named_children else None
+    return cf("object") or cf("value") or cf("operand") or cf("expression") or kn
 
 
 def _has_early_exit(block: Node | None) -> bool:
@@ -126,7 +131,7 @@ class _TaintAnalyzer(_CallEvalBase):
             if unw is not None and self._assign_literal_fields(pname, unw):
                 return
             if unw is not None and unw.type not in _sg._CALL_TYPES:
-                rap = canonicalize_access_path(unw, self.lang)
+                rap = _sg._canon_path(unw, self.lang)
                 if rap and self._copy_path_to_var(pname, rap):
                     return
             self._assign(pname, taint)
@@ -215,9 +220,10 @@ class _TaintAnalyzer(_CallEvalBase):
                     return recv_taint
                 payload, line = self._unwrap_expr(recv), self._line(node)
                 cbs = args[:2] if prop == "then" else args[:1]
-                return set().union(
-                    *(self._invoke_promise_cb(a, recv_taint, payload, line) for a in cbs)
-                )
+                res = set[str]()
+                for a in cbs:
+                    res.update(self._invoke_promise_cb(a, recv_taint, payload, line))
+                return res
             if prop in {"resolve", "reject"} and _ah._node_text(recv).strip() == "Promise":
                 return self._eval_expr(args[0]) if (args := self._call_args(node)) else set()
         if fn.type == "identifier":
@@ -291,20 +297,28 @@ class _TaintAnalyzer(_CallEvalBase):
             k = txt[1:] if txt.startswith("$") and ntype == "interpolated_identifier" else txt
             return self._lookup_var(k)
         if ntype in _SUBSCRIPT_TYPES:
-            if (ap := canonicalize_access_path(node, self.lang)) and "." in ap:
+            if (ap := _sg._canon_path(node, self.lang)) and "." in ap:
                 return hit if (hit := self._lookup_path_or_source(ap)) is not None else set()
         if ntype in _MEMBER_TYPES:
-            if key := (canonicalize_access_path(node, self.lang) or self._safe_var_key(node)):
+            cur: Node | None = node
+            while cur and cur.type in _MEMBER_TYPES and cur.end_byte - cur.start_byte > 512:
+                cur = _member_recv(cur)
+            if cur is not node:
+                return self._eval_expr(cur)
+            recv = _member_recv(node)
+            if key := (_sg._canon_path(node, self.lang) or self._safe_var_key(node)):
                 if key in self.env:
                     return set(self.env[key])
-                if "." in key and (hit := self._lookup_path_or_source(key)) is not None:
-                    return hit
-            recv = cf("object") or cf("value") or cf("operand") or cf("expression") or kid0
-            return (
-                self._eval_expr(recv)
-                if recv and _ah._node_text(recv) not in {"self", "this", "$this"}
-                else set()
+                if "." in key:
+                    if (hit := self._lookup_path_or_source(key)) is not None:
+                        return hit
+                    if recv is not None and recv.type in _MEMBER_TYPES:
+                        return set()
+            ok = recv is not None and (
+                recv.end_byte - recv.start_byte > 16
+                or _ah._node_text(recv) not in {"self", "this", "$this"}
             )
+            return self._eval_expr(recv) if ok else set()
         if self.lang == "php" and ntype == "cast_expression":
             ct = _ah._node_text(cf("type")).strip().lower()
             if ct in _st._PHP_INT_CAST_TYPES:
@@ -317,8 +331,8 @@ class _TaintAnalyzer(_CallEvalBase):
                 self._record_sink(self._line(node), ntype.removesuffix("_expression"), inc)
             return inc
         if (
-            ntype == "unary_expression"
-            and self.lang == "rust"
+            self.lang == "rust"
+            and ntype == "unary_expression"
             and node.children
             and _ah._node_text(node.children[0]) == "*"
         ):
@@ -341,23 +355,16 @@ class _TaintAnalyzer(_CallEvalBase):
             rn = rights[0]
             if rn.type == "call_expression":
                 rc, _, ra, _ = _ah._call_target_and_args(rn, "go")
-                is_atoi = "strconv" in rc and rc.rsplit(".", 1)[-1] in {
-                    "Atoi",
-                    "ParseInt",
-                    "ParseUint",
-                }
-                if is_atoi and ra:
+                b = rc.rsplit(".", 1)[-1]
+                if "strconv" in rc and b in {"Atoi", "ParseInt", "ParseUint"} and ra:
                     ek, sk = self._safe_var_key(lefts[1]), self._guard_var_key(ra[0])
                     if ek and sk and ek != "_":
                         self.atoi_err_to_var[ek] = sk
             taint = self._eval_expr(rn)
-            is_rx = (
-                rn.type == "unary_expression"
-                and bool(rn.children)
-                and _sg._tx(rn.children[0]) == "<-"
-            )
-            k0 = canonicalize_access_path(lefts[0], "go") or self._safe_var_key(lefts[0])
-            k1 = canonicalize_access_path(lefts[1], "go") or self._safe_var_key(lefts[1])
+            is_rx = rn.type == "unary_expression" and bool(rn.children)
+            is_rx = is_rx and _sg._tx(rn.children[0]) == "<-"
+            k0 = _sg._canon_path(lefts[0], "go") or self._safe_var_key(lefts[0])
+            k1 = _sg._canon_path(lefts[1], "go") or self._safe_var_key(lefts[1])
             self._assign(k0, taint)
             self._assign(k1, set() if is_rx else taint)
             return
@@ -370,7 +377,7 @@ class _TaintAnalyzer(_CallEvalBase):
                 rn_i = rights[i] if i < len(rights) else (rights[0] if rights else None)
                 evaled.append((ln, rn_i, self._eval_expr(rn_i)))
         for lnode, rnode, taint in evaled:
-            l_ap = canonicalize_access_path(lnode, self.lang) or self._safe_var_key(lnode)
+            l_ap = _sg._canon_path(lnode, self.lang) or self._safe_var_key(lnode)
             if not (l_ap and rnode is not None and self._assign_literal_fields(l_ap, rnode)):
                 self._assign(l_ap, taint)
 
@@ -453,34 +460,29 @@ class _TaintAnalyzer(_CallEvalBase):
         if eff_rhs.type in _sg._CALL_TYPES:
             rc, _, ra, _ = _ah._call_target_and_args(eff_rhs, self.lang)
             rb = rc.rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("->", 1)[-1]
-            if (
-                rb in {"prepare", "prepareStatement", "mysqli_prepare"}
-                and ra
-                and (lk := self._safe_var_key(lhs))
-            ):
-                si = 1 if (self.lang == "php" and rb == "mysqli_prepare" and len(ra) >= 2) else 0
-                if not self._eval_expr(ra[si]):
-                    self.prepared_vars.add(lk)
-                    self.php_tainted_stmt_vars.discard(lk)
-                elif self.lang == "php":
-                    self.prepared_vars.discard(lk)
-                    self.php_bound_stmt_vars.discard(lk)
-                    self.php_tainted_stmt_vars.add(lk)
+            if rb in {"prepare", "prepareStatement", "mysqli_prepare"} and ra:
+                if lk := self._safe_var_key(lhs):
+                    si = (
+                        1 if (self.lang == "php" and rb == "mysqli_prepare" and len(ra) >= 2) else 0
+                    )
+                    if not self._eval_expr(ra[si]):
+                        self.prepared_vars.add(lk)
+                        self.php_tainted_stmt_vars.discard(lk)
+                    elif self.lang == "php":
+                        self.prepared_vars.discard(lk)
+                        self.php_bound_stmt_vars.discard(lk)
+                        self.php_tainted_stmt_vars.add(lk)
         if lhs.type in _sg._PATTERN_TYPES:
             self._bind_destructure_pattern(lhs, rhs)
             return
-        lkey = canonicalize_access_path(lhs, self.lang) or self._safe_var_key(lhs)
+        lkey = _sg._canon_path(lhs, self.lang) or self._safe_var_key(lhs)
         if self.lang == "rust" and lhs.type == "unary_expression":
             self._eval_expr(lhs)
-        if (
-            lkey
-            and not is_aug
-            and eff_rhs.type in _CLOSURE_TYPES
-            and (cs := self._extract_closure_spec(eff_rhs))
-        ):
-            self.local_closures[lkey] = cs
-            return
-        if self.lang == "rust" and lkey:
+        if lkey and not is_aug and eff_rhs.type in _CLOSURE_TYPES:
+            if cs := self._extract_closure_spec(eff_rhs):
+                self.local_closures[lkey] = cs
+                return
+        if self.lang == "rust" and lkey and eff_rhs.end_byte - eff_rhs.start_byte <= 4096:
             rtxt = _ah._node_text(eff_rhs)
             if any(t in rtxt for t in ("Client::new", "Client::builder", "reqwest::Client")):
                 self.http_client_vars.add(lkey)

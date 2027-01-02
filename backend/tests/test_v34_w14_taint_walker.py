@@ -689,3 +689,135 @@ function rec(x) {
     dt_cycle = (time.perf_counter() - t3) * 1000.0
     assert "x" in res_cycle.tainted_params_to_sink
     assert dt_cycle < 50.0, f"js closure cycle took {dt_cycle:.1f}ms"
+
+
+def test_deep_destructuring_isinstance_and_64kb_member_chains() -> None:
+    analyze_function_taint("typescript", "function w(x: any) { return x; }", ["x"])
+    analyze_function_taint("javascript", "function w(x) { return x; }", ["x"])
+    analyze_function_taint("python", "def w(x):\n    return x\n", ["x"])
+
+    repros = [
+        (
+            "js_deep_obj",
+            "javascript",
+            "function f(x) { const " + "{a:" * 1500 + "v" + "}" * 1500 + " = x; eval(v); }",
+            ["x"],
+            True,
+        ),
+        (
+            "js_deep_arr",
+            "javascript",
+            "function f(x) { const " + "[" * 1500 + "v" + "]" * 1500 + " = x; eval(v); }",
+            ["x"],
+            True,
+        ),
+        (
+            "py_deep_tup",
+            "python",
+            "def f(x):\n    " + "(" * 1500 + "v," + ")" * 1500 + " = x\n    eval(v)\n",
+            ["x"],
+            True,
+        ),
+        (
+            "py_deep_isinstance",
+            "python",
+            "def f(x):\n    if isinstance(x, "
+            + "(" * 1200
+            + "int,"
+            + ")" * 1200
+            + "):\n        eval(x)\n",
+            ["x"],
+            True,
+        ),
+        (
+            "ts_64k_member_tainted",
+            "typescript",
+            "function f(req: any) { const a = req" + ".a" * 32000 + "; eval(a); }",
+            ["req"],
+            True,
+        ),
+        (
+            "py_64k_member_tainted",
+            "python",
+            "def f(req):\n    a = req" + ".a" * 32000 + "\n    eval(a)\n",
+            ["req"],
+            True,
+        ),
+        (
+            "ts_64k_member_clean",
+            "typescript",
+            "function f(req: any) { const a = other" + ".a" * 32000 + "; eval(a); }",
+            ["req"],
+            False,
+        ),
+        (
+            "py_64k_member_clean",
+            "python",
+            "def f(req):\n    a = other" + ".a" * 32000 + "\n    eval(a)\n",
+            ["req"],
+            False,
+        ),
+    ]
+    for label, lang, src, params, expect_tainted in repros:
+        t0 = time.perf_counter()
+        res = analyze_function_taint(lang, src, params)
+        dt = (time.perf_counter() - t0) * 1000.0
+        assert dt < 50.0, f"{label} took {dt:.1f}ms"
+        if expect_tainted:
+            assert params[0] in res.tainted_params_to_sink, f"{label} missed taint"
+        else:
+            assert res.tainted_params_to_sink == {}, f"{label} false positive"
+
+
+def test_allowlist_null_polarity_guards() -> None:
+    # Missing-from-allowlist branch MUST NOT suppress taint inside the if body.
+    py_missing_sink = analyze_function_taint(
+        "python",
+        """
+def f(x):
+    if ALLOWED_MAP.get(x) is None:
+        eval(x)
+""",
+        ["x"],
+    )
+    assert "x" in py_missing_sink.tainted_params_to_sink
+
+    py_eq_none_sink = analyze_function_taint(
+        "python",
+        """
+def f(x):
+    if ALLOWED_MAP.get(x) == None:
+        eval(x)
+""",
+        ["x"],
+    )
+    assert "x" in py_eq_none_sink.tainted_params_to_sink
+
+    js_neg_sink = analyze_function_taint(
+        "javascript",
+        """
+function f(x) {
+    if (ALLOWED_LIST.indexOf(x) === -1) {
+        eval(x);
+    }
+}
+""",
+        ["x"],
+    )
+    assert "x" in js_neg_sink.tainted_params_to_sink
+
+    # Early-return on is None / === -1 and positive is not None / != None MUST clear taint.
+    for src in (
+        "def f(x):\n    if ALLOWED_MAP.get(x) is None:\n        return\n    eval(x)\n",
+        "def f(x):\n    if ALLOWED_MAP.get(x) is not None:\n        eval(x)\n",
+        "def f(x):\n    if ALLOWED_MAP.get(x) != None:\n        eval(x)\n",
+    ):
+        res_py = analyze_function_taint("python", src, ["x"])
+        assert res_py.tainted_params_to_sink == {}
+
+    for js_src in (
+        "function f(x) { if (ALLOWED_MAP[x] !== undefined) { eval(x); } }",
+        "function f(x) { if (ALLOWED_LIST.indexOf(x) === -1) { return; } eval(x); }",
+    ):
+        res_js = analyze_function_taint("javascript", js_src, ["x"])
+        assert res_js.tainted_params_to_sink == {}

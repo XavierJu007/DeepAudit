@@ -23,13 +23,13 @@ _MAX_AST_DEPTH, _MAX_ITER_NODES = 96, 4096
 _JS_LANGS, _JVM_LANGS = frozenset({"javascript", "typescript"}), frozenset({"java", "kotlin"})
 _CALL_TYPES = _fs(
     "call_expression call method_invocation invocation_expression function_call_expression "
-    "member_call_expression scoped_call_expression macro_invocation object_creation_expression "
-    "new_expression"
+    "member_call_expression scoped_call_expression macro_invocation object_creation_expression new_expression"
 )
 _PATTERN_TYPES = _fs("object_pattern array_pattern tuple_pattern list_pattern pattern_list")
 _SEQ_TYPES = _fs("array list tuple expression_list")
 _DICT_TYPES = _fs("dictionary object composite_literal struct_expression array_creation_expression")
 _UNWRAP_TYPES = _fs("await await_expression try_expression parenthesized_expression")
+_BANG_TYPES = _fs("unary_expression unary_op_expression")
 _LIT_ELEMS = _fs(
     "string string_literal interpreted_string_literal raw_string_literal number integer "
     "integer_literal decimal_integer_literal number_literal float true false boolean"
@@ -46,6 +46,11 @@ _UNWRAP_METHODS = _fs("as_str as_ref to_string trim strip")
 _ID_TYPES = _fs("identifier simple_identifier variable_name shorthand_property_identifier_pattern")
 _ALLOWLIST_RE = re.compile(r"\b(?:ALLOWED|ALLOWLIST|WHITELIST|VALID_)\w*\b", re.I)
 _DENYLIST_RE = re.compile(r"\b(?:BLOCKED|DENY|BLACKLIST|DISALLOW)\w*\b", re.I)
+_NEG_NULL_RE = re.compile(
+    r"\bis\s+(?:None|False)\b|(?<![!=])===?\s*(?:None|null|undefined|nil|false|False|-1)\b"
+    r"|\.indexOf\([^()]*\)\s*<\s*0\b|\bnot\s+in\b"
+)
+_POS_NEQ_RE = re.compile(r"!==?\s*(?:None|null|undefined|nil|false|False|-1)\b")
 _NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _Guards = tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]
 _Snap = tuple[dict[str, set[str]], set[str]]
@@ -68,10 +73,9 @@ def _tx(node: Node | None) -> str:
 def _unwrap_parens(node: Node) -> Node:
     cur = node
     for _ in range(_MAX_AST_DEPTH):
-        if cur.type == "parenthesized_expression" and cur.named_children:
-            cur = cur.named_children[0]
-        else:
-            break
+        if not (cur.type == "parenthesized_expression" and cur.named_children):
+            return cur
+        cur = cur.named_children[0]
     return cur
 
 
@@ -82,9 +86,8 @@ def _iter_identifiers(node: Node) -> list[str]:
         cur = stack.pop()
         if cur.type in _m._COMMENT_TYPES:
             continue
-        if cur.type == "pair_pattern":
-            if (val := _cf(cur, "value")) is not None:
-                stack.append(val)
+        if cur.type == "pair_pattern" and (val := _cf(cur, "value")) is not None:
+            stack.append(val)
         elif cur.type in _ID_TYPES:
             out.append(_tx(cur))
         else:
@@ -92,16 +95,27 @@ def _iter_identifiers(node: Node) -> list[str]:
     return out
 
 
-def _is_safe_py_type(node: Node | None) -> bool:
-    if node is None:
+def _canon_path(node: Node | None, lang: str) -> str | None:
+    if node is None or node.end_byte - node.start_byte > 512:
+        return None
+    return canonicalize_access_path(node, lang)
+
+
+def _is_neg_guard(text: str) -> bool:
+    return bool(_NEG_NULL_RE.search(text) or ("!=" in text and not _POS_NEQ_RE.search(text)))
+
+
+def _is_safe_py_type(node: Node | None, depth: int = 0) -> bool:
+    if node is None or depth >= _MAX_AST_DEPTH:
         return False
+    d = depth + 1
     if node.type in {"identifier", "attribute"}:
         return _tx(node).rsplit(".", 1)[-1] in _PY_SAFE_TYPES
     if node.type in {"tuple", "parenthesized_expression"}:
         items = [c for c in node.named_children if c.type not in _m._COMMENT_TYPES]
-        return bool(items) and all(_is_safe_py_type(c) for c in items)
+        return bool(items) and all(_is_safe_py_type(c, d) for c in items)
     if node.type == "binary_operator" and _tx(_cf(node, "operator")) == "|":
-        return _is_safe_py_type(_cf(node, "left")) and _is_safe_py_type(_cf(node, "right"))
+        return _is_safe_py_type(_cf(node, "left"), d) and _is_safe_py_type(_cf(node, "right"), d)
     return False
 
 
@@ -172,9 +186,8 @@ class _TaintAnalyzerBase:
         if any(g["line"] == line and g["matched_pattern"] == pat for g in self.bypassable_guards):
             return
         row = {"line": line, "matched_pattern": pat, "bypass_reason": sem.bypass_reason}
-        self.bypassable_guards.append(
-            row | {"recommended_fix": sem.recommended_fix, "snippet": text.strip()[:160]}
-        )
+        row |= {"recommended_fix": sem.recommended_fix, "snippet": text.strip()[:160]}
+        self.bypassable_guards.append(row)
 
     def _record_sink(self, line: int, label: str, origins: set[str]) -> None:
         ref = f"{line}:{label}"
@@ -183,8 +196,12 @@ class _TaintAnalyzerBase:
             self.to_sink.setdefault(origin, set()).add(ref)
 
     def _safe_var_key(self, node: Node | None) -> str | None:
-        cur = _unwrap_parens(node) if node is not None else None
-        return _ah._normalize_var_key(cur, self.lang) if cur is not None else None
+        if node is None or node.end_byte - node.start_byte > 2048:
+            return None
+        cur = _unwrap_parens(node)
+        if cur.end_byte - cur.start_byte > 2048:
+            return None
+        return _ah._normalize_var_key(cur, self.lang)
 
     def _assign_single(self, key: str, origins: set[str], clear_root: bool = False) -> None:
         self.atoi_err_to_var.pop(key, None)
@@ -213,9 +230,6 @@ class _TaintAnalyzerBase:
             if self.lang == "php" and lhs_key.startswith("$"):
                 self._assign_single(lhs_key[1:], origins)
 
-    def _clear_object_root(self, lhs_key: str) -> None:
-        self._assign_single(lhs_key, set(), clear_root=True)
-
     def _assign_literal_fields(self, base_key: str, rhs: Node, depth: int = 0) -> bool:
         if depth >= _MAX_AST_DEPTH:
             return False
@@ -229,27 +243,27 @@ class _TaintAnalyzerBase:
         else:
             return False
         evaluated = [(fn, vn, self._eval_expr(vn)) for fn, vn in items]
-        self._clear_object_root(base_key)
+        self._assign_single(base_key, set(), clear_root=True)
         for fn, vn, vt in evaluated:
             ck = f"{base_key}.{fn}"
             if not self._assign_literal_fields(ck, vn, depth + 1):
                 self._assign(ck, vt)
         return True
 
-    def _lookup_field_access(self, canon_key: str) -> set[str] | None:
+    def _lookup_field_access(self, ck: str) -> set[str] | None:
         """Look up a dotted access path strictly, isolating sibling fields."""
-        if canon_key in self.env:
-            return set(self.env[canon_key])
-        parts = canon_key.split(".")
-        is_c = any(".".join(parts[:i]) in self.clean_fields for i in range(len(parts) - 1, 0, -1))
-        if canon_key in self.clean_fields or is_c:
+        if ck in self.env:
+            return set(self.env[ck])
+        cf, dv = self.clean_fields, self._dotted_vars
+        if ck in cf or any(ck.startswith(f"{c}.") for c in cf):
             return set()
-        for i in range(len(parts) - 1, 0, -1):
-            if (parent := ".".join(parts[:i])) in self.env:
-                return set(self.env[parent])
-        prefix = f"{parts[0]}."
-        sub = any(k.startswith(prefix) for k in self._dotted_vars | self.clean_fields)
-        return set() if sub else None
+        if h := max((k for k in dv if ck.startswith(f"{k}.")), key=len, default=None):
+            return set(self.env[h])
+        root = ck.split(".", 1)[0]
+        if root in self.env:
+            return set(self.env[root])
+        p = f"{root}."
+        return set() if any(k.startswith(p) for k in dv | cf) else None
 
     def _lookup_var(self, key: str) -> set[str]:
         if key in self.env:
@@ -285,7 +299,7 @@ class _TaintAnalyzerBase:
     def _go_chan_key(self, ch_node: Node | None) -> str | None:
         if ch_node is None:
             return None
-        cur = canonicalize_access_path(ch_node, "go") or self._safe_var_key(ch_node)
+        cur = _canon_path(ch_node, "go") or self._safe_var_key(ch_node)
         seen: set[str] = set()
         while cur and cur in self.channel_aliases and cur not in seen:
             seen.add(cur)
@@ -315,20 +329,19 @@ class _TaintAnalyzerBase:
                     break
                 ot, pt = _tx(_cf(fn, "object")), _tx(_cf(fn, "property"))
                 args = [c for c in an.named_children if c.type not in _m._COMMENT_TYPES]
-                if ot != "Promise" or len(args) != 1:
-                    break
-                if pt == "resolve" or (pt in {"all", "allSettled"} and args[0].type == "array"):
-                    cur = args[0]
-                    continue
+                if ot == "Promise" and len(args) == 1:
+                    is_all = pt in {"all", "allSettled"} and args[0].type == "array"
+                    if pt == "resolve" or is_all:
+                        cur = args[0]
+                        continue
             break
         return cur
 
     def _copy_path_to_var(self, dst: str, src: str, skip: frozenset[str] = frozenset()) -> bool:
         prefix, plen = f"{src}.", len(src) + 1
-        keys = [k for k in self._dotted_vars | self.clean_fields if k.startswith(prefix)]
-        if not keys:
+        if not (keys := [k for k in self._dotted_vars | self.clean_fields if k.startswith(prefix)]):
             return False
-        self._clear_object_root(dst)
+        self._assign_single(dst, set(), clear_root=True)
         for k in keys:
             if (rel := k[plen:]).split(".", 1)[0] not in skip:
                 self._assign(f"{dst}.{rel}", set(self.env[k]) if k in self.env else set())
@@ -336,21 +349,26 @@ class _TaintAnalyzerBase:
             self._assign(dst, set(self.env[src]))
         return True
 
-    def _bind_pat_leaf(
-        self, pat: Node | None, vn: Node | None, fap: str | None, taint: set[str], has_ex: bool
-    ) -> None:
-        if pat is None:
+    def _slot(self, bap: str | None, k: str | int, fb: set[str]) -> tuple[str | None, set[str]]:
+        if not bap:
+            return None, fb
+        ap = f"{bap}.{k}"
+        return ap, fb if (h := self._lookup_field_access(ap)) is None else h
+
+    def _leaf(self, p: Node | None, s: Node | str | None, t: set[str], ex: bool, d: int) -> None:
+        if p is None:
             return
-        if pat.type in _PATTERN_TYPES:
-            self._bind_destructure_pattern(pat, vn or pat, taint, None if vn else fap)
+        if p.type in _PATTERN_TYPES:
+            rhs, bav = (s, None) if isinstance(s, Node) else (p, s)
+            self._bind_destructure_pattern(p, rhs, t, bav, d + 1)
             return
-        if not (tn := self._safe_var_key(pat) or _tx(pat)):
+        if not (tn := self._safe_var_key(p) or _tx(p)):
             return
-        if vn is not None and not has_ex and self._assign_literal_fields(tn, vn):
+        if isinstance(s, Node) and not ex and self._assign_literal_fields(tn, s):
             return
-        if fap is not None and not has_ex and self._copy_path_to_var(tn, fap):
+        if isinstance(s, str) and not ex and self._copy_path_to_var(tn, s):
             return
-        self._assign(tn, taint)
+        self._assign(tn, t)
 
     def _parse_obj_item(self, item: Node) -> tuple[str | None, Node | None, set[str]]:
         if item.type == "shorthand_property_identifier_pattern":
@@ -373,14 +391,15 @@ class _TaintAnalyzerBase:
         return key, vp, ex
 
     def _bind_destructure_pattern(
-        self, lhs: Node, rhs: Node, t_ov: set[str] | None = None, base_ov: str | None = None
+        self, lhs: Node, rhs: Node, t_ov: set[str] | None = None, bap: str | None = None, d: int = 0
     ) -> None:
-        eff = None if base_ov else self._unwrap_expr(rhs)
-        if eff is None and base_ov is None:
+        eff = None if (bap or d >= _MAX_AST_DEPTH) else self._unwrap_expr(rhs)
+        if d >= _MAX_AST_DEPTH or (eff is None and bap is None):
+            val = t_ov if t_ov is not None else self._eval_expr(rhs)
             for name in _iter_identifiers(lhs):
-                self._assign(name, t_ov or set())
+                self._assign(name, val)
             return
-        is_obj, lit_map, seq_vals, bap = lhs.type == "object_pattern", None, None, base_ov
+        is_obj, lit_map, seq_vals = lhs.type == "object_pattern", None, None
         if is_obj and eff and eff.type in {"object", "dictionary"}:
             flds = extract_field_literals(eff, self.lang)
             lit_map = {k: (v, self._eval_expr(v)) for k, v in flds}
@@ -388,31 +407,29 @@ class _TaintAnalyzerBase:
             kids = [c for c in eff.named_children if c.type not in _m._COMMENT_TYPES]
             seq_vals = [(c, self._eval_expr(c)) for c in kids]
         elif not bap and eff and eff.type not in _CALL_TYPES:
-            bap = canonicalize_access_path(eff, self.lang)
+            bap = _canon_path(eff, self.lang)
         col = lit_map is not None or seq_vals is not None
         fb = set() if col else (t_ov if t_ov is not None else self._eval_expr(rhs))
         if is_obj:
-            self._bind_obj_pattern(lhs, lit_map, bap, fb)
+            self._obj_pat(lhs, lit_map, bap, fb, d)
         else:
-            self._bind_seq_pattern(lhs, seq_vals, bap, fb)
+            self._seq_pat(lhs, seq_vals, bap, fb, d)
 
-    def _bind_obj_pattern(
-        self, lhs: Node, lit_map: _LitMap, base_ap: str | None, fb: set[str]
-    ) -> None:
+    def _obj_pat(self, lhs: Node, lm: _LitMap, bap: str | None, fb: set[str], d: int) -> None:
         consumed: set[str] = set()
         for child in lhs.named_children:
             if child.type in _m._COMMENT_TYPES:
                 continue
             if child.type == "rest_pattern":
-                if not (rn := next(iter(_iter_identifiers(child)), None)):
-                    continue
-                if lit_map is not None:
-                    self._clear_object_root(rn)
-                    for k, (rvn, rvt) in lit_map.items():
-                        if k not in consumed and not self._assign_literal_fields(f"{rn}.{k}", rvn):
-                            self._assign(f"{rn}.{k}", rvt)
-                elif not (base_ap and self._copy_path_to_var(rn, base_ap, frozenset(consumed))):
-                    self._assign(rn, fb)
+                if rn := next(iter(_iter_identifiers(child)), None):
+                    if lm is not None:
+                        self._assign_single(rn, set(), clear_root=True)
+                        for k, (rvn, rvt) in lm.items():
+                            kp = f"{rn}.{k}"
+                            if k not in consumed and not self._assign_literal_fields(kp, rvn):
+                                self._assign(kp, rvt)
+                    elif not (bap and self._copy_path_to_var(rn, bap, frozenset(consumed))):
+                        self._assign(rn, fb)
                 continue
             key, vp, ex = self._parse_obj_item(child)
             if key is None:
@@ -420,14 +437,12 @@ class _TaintAnalyzerBase:
                     self._assign(name, fb)
                 continue
             consumed.add(key)
-            vn, vt = (lit_map[key] if key in lit_map else (None, set())) if lit_map else (None, fb)
-            fap = f"{base_ap}.{key}" if base_ap is not None else None
-            if fap is not None and (hit := self._lookup_field_access(fap)) is not None:
-                vt = hit
-            self._bind_pat_leaf(vp, vn, fap, vt | ex, bool(ex))
+            vn, vt = (lm[key] if key in lm else (None, set())) if lm else (None, fb)
+            fap, vt = self._slot(bap, key, vt)
+            self._leaf(vp, vn if vn is not None else fap, vt | ex, bool(ex), d)
 
-    def _seq_rest(self, base_ap: str, slot: int, fb: set[str]) -> set[str]:
-        prefix, plen, tail, seen = f"{base_ap}.", len(base_ap) + 1, set[str](), False
+    def _seq_rest(self, bap: str, slot: int, fb: set[str]) -> set[str]:
+        prefix, plen, tail, seen = f"{bap}.", len(bap) + 1, set[str](), False
         for k in self._dotted_vars | self.clean_fields:
             if (h := k[plen:].split(".", 1)[0] if k.startswith(prefix) else "").isdigit():
                 seen = True
@@ -435,9 +450,7 @@ class _TaintAnalyzerBase:
                     tail.update(self.env[k])
         return tail if seen else fb
 
-    def _bind_seq_pattern(
-        self, lhs: Node, seq_vals: _SeqVals, base_ap: str | None, fb: set[str]
-    ) -> None:
+    def _seq_pat(self, lhs: Node, sv: _SeqVals, bap: str | None, fb: set[str], d: int) -> None:
         slot = 0
         for child in lhs.children:
             if child.type == ",":
@@ -446,24 +459,21 @@ class _TaintAnalyzerBase:
                 continue
             elif child.type in {"rest_pattern", "list_splat_pattern"}:
                 if rn := next(iter(_iter_identifiers(child)), None):
-                    val = (
-                        set().union(*(t for _, t in seq_vals[slot:]))
-                        if seq_vals is not None
-                        else (self._seq_rest(base_ap, slot, fb) if base_ap else fb)
-                    )
+                    if sv is not None:
+                        val = set().union(*(t for _, t in sv[slot:]))
+                    else:
+                        val = self._seq_rest(bap, slot, fb) if bap else fb
                     self._assign(rn, val)
             else:
                 pat, ex = child, set()
                 if pat.type == "assignment_pattern":
                     ex, pat = self._eval_expr(_cf(pat, "right")), (_cf(pat, "left") or pat)
-                en, iap, et = (None, None, fb)
-                if seq_vals is not None:
-                    en, et = seq_vals[slot] if slot < len(seq_vals) else (None, set())
-                elif base_ap is not None:
-                    iap = f"{base_ap}.{slot}"
-                    if (hit := self._lookup_field_access(iap)) is not None:
-                        et = hit
-                self._bind_pat_leaf(pat, en, iap, et | ex, bool(ex))
+                en, iap, et = None, None, fb
+                if sv is not None:
+                    en, et = sv[slot] if slot < len(sv) else (None, set())
+                else:
+                    iap, et = self._slot(bap, slot, fb)
+                self._leaf(pat, en if en is not None else iap, et | ex, bool(ex), d)
 
     def _find_callee_summary(self, callee: str) -> Any | None:
         if not self.callee_summaries or not callee:
@@ -491,19 +501,15 @@ class _TaintAnalyzerBase:
         if self.lang == "python":
             if bare in {"quote", "split"} and "shlex" in callee:
                 return f"shlex.{bare}"
-            return (
-                "html_escape"
-                if bare == "escape" and ("html" in callee or "markupsafe" in callee)
-                else None
-            )
+            if bare == "escape" and ("html" in callee or "markupsafe" in callee):
+                return "html_escape"
+            return None
         if self.lang == "go":
             if bare == "Clean" and "filepath" in callee:
                 return "filepath.Clean"
-            return (
-                f"strconv.{bare}()"
-                if bare in {"Atoi", "ParseInt", "ParseUint"} and "strconv" in callee
-                else None
-            )
+            if bare in {"Atoi", "ParseInt", "ParseUint"} and "strconv" in callee:
+                return f"strconv.{bare}()"
+            return None
         if self.lang == "csharp":
             if bare == "GetFileName" and "path" in callee.lower():
                 return "Path.GetFileName"
@@ -521,34 +527,36 @@ class _TaintAnalyzerBase:
 
     def _guard_var_key(self, node: Node | None) -> str | None:
         cur = _unwrap_parens(node) if node is not None else None
-        if cur is not None and self.lang == "rust" and cur.type == "reference_expression":
-            cur = _cf(cur, "value") or _kid0(cur)
-        if cur is None or cur.type in _LIT_ELEMS or _ah._is_string_literal_node(cur, self.lang):
-            return None
-        if cur.type in {"call_expression", "call", "method_invocation"}:
-            callee, recv, _, _ = _ah._call_target_and_args(cur, self.lang)
-            if recv and callee.rsplit(".", 1)[-1] in _UNWRAP_METHODS:
-                return self._guard_var_key(recv)
-        return canonicalize_access_path(cur, self.lang) or self._safe_var_key(cur)
+        for _ in range(16):
+            if cur is None or cur.type in _LIT_ELEMS or _ah._is_string_literal_node(cur, self.lang):
+                return None
+            if self.lang == "rust" and cur.type == "reference_expression":
+                cur = _cf(cur, "value") or _kid0(cur)
+            elif cur.type in {"call_expression", "call", "method_invocation"}:
+                callee, recv, _, _ = _ah._call_target_and_args(cur, self.lang)
+                if recv and callee.rsplit(".", 1)[-1] in _UNWRAP_METHODS:
+                    cur = recv
+                    continue
+                break
+            else:
+                break
+        return _canon_path(cur, self.lang) or self._safe_var_key(cur) if cur else None
 
     def _is_allowlist_holder(self, node: Node) -> bool:
         if node.type == "new_expression" and _tx(_cf(node, "constructor")) == "Set":
             if (an := _cf(node, "arguments")) and an.named_children:
                 node = an.named_children[0]
-        if node.type in _SEQ_TYPES or node.type in {"set", "array_creation_expression"}:
-            el = [
-                c.named_children[-1]
-                if c.type == "array_element_initializer" and c.named_children
-                else c
-                for c in node.named_children
-                if c.type not in _m._COMMENT_TYPES
-            ]
-            ok = _ah._is_string_literal_node
-            return bool(el) and all(
-                ok(e, self.lang) or e.type in _LIT_ELEMS or _NUM_RE.match(_tx(e)) for e in el
-            )
-        txt = _tx(node)
-        return bool(_ALLOWLIST_RE.search(txt) and not _DENYLIST_RE.search(txt))
+        if node.type in _SEQ_TYPES | {"set", "array_creation_expression"}:
+            seen, ok = False, _ah._is_string_literal_node
+            for c in node.named_children:
+                if c.type in _m._COMMENT_TYPES:
+                    continue
+                seen, cn = True, c.named_children
+                e = cn[-1] if c.type == "array_element_initializer" and cn else c
+                if not (ok(e, self.lang) or e.type in _LIT_ELEMS or _NUM_RE.match(_tx(e))):
+                    return False
+            return seen
+        return bool(_ALLOWLIST_RE.search(txt := _tx(node)) and not _DENYLIST_RE.search(txt))
 
     def _var_guards(self, label: str, node: Node, neg: bool) -> _Guards:
         vset = {v for v in _iter_identifiers(node) if v in self.env or v in self.param_lookup}
@@ -561,24 +569,24 @@ class _TaintAnalyzerBase:
 
     def _check_call_guard(self, node: Node) -> _Guards:
         callee, recv, args, _ = _ah._call_target_and_args(node, self.lang)
+        if not args:
+            return [], [], []
         bare, lbl = callee.rsplit(".", 1)[-1].rsplit("\\", 1)[-1], None
-        if args:
-            if self.lang == "python" and callee == "isinstance" and len(args) >= 2:
-                lbl = "isinstance" if _is_safe_py_type(args[1]) else None
-            elif self.lang in _JS_LANGS:
-                if callee.startswith("Number.") and bare in _JS_NUM_METHODS:
-                    lbl = "Number()"
-                elif bare in {"includes", "has"} and recv and self._is_allowlist_holder(recv):
-                    lbl = "allowlist"
-            elif self.lang in _JVM_LANGS and bare == "contains" and recv:
-                is_of = _tx(recv).startswith(("List.of(", "Set.of(", "Arrays.asList("))
-                if is_of or self._is_allowlist_holder(recv):
-                    lbl = "allowlist"
-            elif self.lang == "php":
-                if bare in _PHP_SAFE_FUNCS:
-                    lbl = bare
-                elif bare == "in_array" and len(args) >= 3 and _tx(args[2]).lower() == "true":
-                    lbl = "allowlist" if self._is_allowlist_holder(args[1]) else None
+        if self.lang == "python" and callee == "isinstance" and len(args) >= 2:
+            lbl = "isinstance" if _is_safe_py_type(args[1]) else None
+        elif self.lang in _JS_LANGS:
+            if callee.startswith("Number.") and bare in _JS_NUM_METHODS:
+                lbl = "Number()"
+            elif bare in {"includes", "has"} and recv and self._is_allowlist_holder(recv):
+                lbl = "allowlist"
+        elif self.lang in _JVM_LANGS and bare == "contains" and recv:
+            ok_of = _tx(recv).startswith(("List.of(", "Set.of(", "Arrays.asList("))
+            lbl = "allowlist" if ok_of or self._is_allowlist_holder(recv) else None
+        elif self.lang == "php":
+            if bare in _PHP_SAFE_FUNCS:
+                lbl = bare
+            elif bare == "in_array" and len(args) >= 3 and _tx(args[2]).lower() == "true":
+                lbl = "allowlist" if self._is_allowlist_holder(args[1]) else None
         return self._guard_res(lbl, self._guard_var_key(args[0]), False) if lbl else ([], [], [])
 
     def _check_bin_guard(self, node: Node) -> _Guards:
@@ -602,8 +610,8 @@ class _TaintAnalyzerBase:
             op = "not in" if "not in" in ops else ("in" if "in" in ops else None)
             if op and self._is_allowlist_holder(kids[-1]):
                 return self._guard_res("allowlist", self._guard_var_key(kids[0]), op == "not in")
-        if ntype == "binary_expression":
-            return self._check_bin_guard(node)
+        if ntype == "binary_expression" and (bg := self._check_bin_guard(node))[0]:
+            return bg
         if self.lang in _JVM_LANGS and ntype == "instanceof_expression" and len(kids) >= 2:
             if _tx(kids[1]).rsplit(".", 1)[-1] in _JVM_SAFE_TYPES:
                 return self._guard_res("instanceof", self._guard_var_key(kids[0]), False)
@@ -617,69 +625,64 @@ class _TaintAnalyzerBase:
             lbl = "Guid.TryParse" if "Guid.TryParse" in cond_text else "int.TryParse"
             return self._var_guards(lbl, node, False)
         if self.lang == "rust":
-            can_v = any(v in self.rust_canonicalized_vars for v in _iter_identifiers(node))
-            if "starts_with(" in cond_text and (".canonicalize(" in cond_text or can_v):
-                return self._var_guards("canonicalize", node, False)
+            if "starts_with(" in cond_text:
+                ids = set(_iter_identifiers(node))
+                if ".canonicalize(" in cond_text or (ids & self.rust_canonicalized_vars):
+                    return self._var_guards("canonicalize", node, False)
             if _st._RUST_ARRAY_ALLOWLIST_RE.search(cond_text):
                 return self._var_guards("allowlist", node, False)
         if _ALLOWLIST_RE.search(cond_text) and not _DENYLIST_RE.search(cond_text):
-            vset = {v for v in _iter_identifiers(node) if v in self.env or v in self.param_lookup}
-            if vset := {v for v in vset if not _ALLOWLIST_RE.match(v)}:
-                neg = "!=" in cond_text or "not in" in cond_text
-                guards = [("allowlist", v) for v in sorted(vset)]
-                return ["allowlist"], ([] if neg else guards), (guards if neg else [])
+            ok = self.env.keys() | self.param_lookup.keys()
+            if vs := {v for v in _iter_identifiers(node) if v in ok and not _ALLOWLIST_RE.match(v)}:
+                neg = _is_neg_guard(cond_text)
+                gs = [("allowlist", v) for v in sorted(vs)]
+                return ["allowlist"], ([] if neg else gs), (gs if neg else [])
         return [], [], []
 
     def _analyze_atomic_guard(self, node: Node) -> _Guards:
         if node.end_byte - node.start_byte > 4096:
             return [], [], []
-        cond_text = _ah._node_text(node)
-        self._check_auth_text(cond_text)
-        line, assess_fn = self._line(node), _tm_attr("assess_sanitizer", assess_sanitizer)
-        sem = assess_fn(cond_text, lang=self.lang)
-        is_jvm = self.lang in _JVM_LANGS
-        j_norm = is_jvm and "path_normalize" in self.sanitizers and ".startsWith(" in cond_text
+        ct = _ah._node_text(node)
+        self._check_auth_text(ct)
+        ln_no, assess_fn = self._line(node), _tm_attr("assess_sanitizer", assess_sanitizer)
+        sem = assess_fn(ct, lang=self.lang)
+        jn = self.lang in _JVM_LANGS and "path_normalize" in self.sanitizers
+        jn = jn and ".startsWith(" in ct
         if sem.classification == "weak_bypassable":
-            if j_norm and sem.matched_pattern == "prefix_check_no_trailing_sep":
-                return self._var_guards("realpath/commonpath", node, "!=" in cond_text)
-            self._record_bypassable_guard(line, sem, cond_text)
+            if jn and sem.matched_pattern == "prefix_check_no_trailing_sep":
+                return self._var_guards("realpath/commonpath", node, "!=" in ct)
+            self._record_bypassable_guard(ln_no, sem, ct)
             return [], [], []
-        if _m._PATH_CHECK_RE.search(cond_text):
-            peval = assess_fn(cond_text, sink_kind="path", lang=self.lang)
-            if peval.classification == "weak_bypassable" and not j_norm:
-                self._record_bypassable_guard(line, peval, cond_text)
+        if _m._PATH_CHECK_RE.search(ct):
+            peval = assess_fn(ct, sink_kind="path", lang=self.lang)
+            if peval.classification == "weak_bypassable" and not jn:
+                self._record_bypassable_guard(ln_no, peval, ct)
                 return [], [], []
-            return self._var_guards("realpath/commonpath", node, "!=" in cond_text)
+            return self._var_guards("realpath/commonpath", node, "!=" in ct)
         if sem.classification == "strong":
             pat = sem.matched_pattern
             if pat in {"commonpath/is_relative_to", "basename"}:
-                return self._var_guards("realpath/commonpath", node, "!=" in cond_text)
+                return self._var_guards("realpath/commonpath", node, "!=" in ct)
             if pat in _ALLOW_PATS:
-                is_neg = bool(re.search(r"\b(?:is\s+None|==\s*(?:None|null|false))\b", cond_text))
-                return self._var_guards("allowlist", node, is_neg)
+                return self._var_guards("allowlist", node, _is_neg_guard(ct))
             if pat == "constant_time_compare":
                 return ["constant_time_compare"], [], []
-        return self._check_lang_atomic_guard(node, cond_text)
+        return self._check_lang_atomic_guard(node, ct)
 
     def _analyze_guard_expr(self, node: Node | None, depth: int = 0) -> _Guards:
         if node is None or depth >= _MAX_AST_DEPTH or node.type in _m._COMMENT_TYPES:
             return [], [], []
-        ntype = node.type
-        if ntype == "parenthesized_expression" and node.named_children:
+        nt = node.type
+        if nt == "parenthesized_expression" and node.named_children:
             return self._analyze_guard_expr(node.named_children[0], depth + 1)
-        is_bang = (
-            ntype in {"unary_expression", "unary_op_expression"}
-            and bool(node.children)
-            and _tx(node.children[0]) == "!"
-        )
-        if ntype == "not_operator" or is_bang:
+        bang = nt in _BANG_TYPES and bool(node.children) and _tx(node.children[0]) == "!"
+        if nt == "not_operator" or bang:
             if (arg := _cf(node, "argument") or _cf(node, "operand") or _kid0(node)) is not None:
                 sans, pos, neg = self._analyze_guard_expr(arg, depth + 1)
                 return sans, neg, pos
-        if ntype in {"boolean_operator", "binary_expression"}:
+        if nt in {"boolean_operator", "binary_expression"}:
             if (op := _tx(_cf(node, "operator"))) in {"and", "&&", "or", "||"}:
-                ln, rn = _cf(node, "left"), _cf(node, "right")
-                if ln is not None and rn is not None:
+                if (ln := _cf(node, "left")) is not None and (rn := _cf(node, "right")) is not None:
                     sl, pl, nl = self._analyze_guard_expr(ln, depth + 1)
                     sr, pr, nr = self._analyze_guard_expr(rn, depth + 1)
                     sans = list(dict.fromkeys([*sl, *sr]))
