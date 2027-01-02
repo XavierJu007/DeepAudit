@@ -17,7 +17,7 @@ from dataclasses import asdict, astuple, dataclass, fields
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
-from typing import Concatenate, Literal, ParamSpec, TypeVar, cast
+from typing import Any, Concatenate, Literal, ParamSpec, TypeVar, cast
 
 from app.utils.async_utils import prepare_in_thread
 
@@ -216,20 +216,24 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
-def _read_snapshot(  # noqa: UP047  # mypy targets Python 3.11 (PEP 695 requires 3.12+)
-    query: Callable[Concatenate[CodeIndex, _P], _R],
-) -> Callable[Concatenate[CodeIndex, _P], _R]:
-    """Keep multi-statement navigation on one WAL revision during a concurrent rebuild."""
+class _ReadSnapshot:
+    def __call__(
+        self, query: Callable[Concatenate[CodeIndex, _P], _R]
+    ) -> Callable[Concatenate[CodeIndex, _P], _R]:
+        """Keep multi-statement navigation on one WAL revision during a concurrent rebuild."""
 
-    @wraps(query)
-    def read(self: CodeIndex, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
-        if self._db.in_transaction:
-            return query(self, *args, **kwargs)
-        with self._db:
-            self._db.execute("BEGIN")
-            return query(self, *args, **kwargs)
+        @wraps(query)
+        def read(index: CodeIndex, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+            if index._db.in_transaction:
+                return query(index, *args, **kwargs)
+            with index._db:
+                index._db.execute("BEGIN")
+                return query(index, *args, **kwargs)
 
-    return read
+        return read
+
+
+_read_snapshot = _ReadSnapshot()
 
 
 class CodeIndex:
@@ -936,7 +940,7 @@ class CodeIndex:
         direction: Literal["incoming", "outgoing", "both"] = "both",
         depth: int = 3,
         max_nodes: int = 80,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Breadth-first trees of resolved definitions. Each direction visits a symbol once."""
         if direction not in {"incoming", "outgoing", "both"}:
             raise ValueError("direction must be incoming, outgoing or both")

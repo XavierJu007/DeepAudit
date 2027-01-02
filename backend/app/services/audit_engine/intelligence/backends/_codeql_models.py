@@ -75,7 +75,7 @@ def _names(row: MethodSpec) -> tuple[str, list[str]]:
     return owner, names
 
 
-def _tuple(lang: str, owner: str, method: str, access: str, kind: str) -> list:
+def _tuple(lang: str, owner: str, method: str, access: str, kind: str) -> list[str | bool]:
     if lang in {"python", "javascript", "ruby"}:
         root = owner or {"python": "builtins", "javascript": "global", "ruby": "Object"}[lang]
         member = "Method" if lang == "ruby" else "Member"
@@ -96,7 +96,7 @@ def _tuple(lang: str, owner: str, method: str, access: str, kind: str) -> list:
     return [namespace, type_name, bool(type_name), method, "", "", access, kind, "manual"]
 
 
-def _model_rows(lang: str, row: MethodSpec) -> tuple[str, list[list]]:
+def _model_rows(lang: str, row: MethodSpec) -> tuple[str, list[list[str | bool]]]:
     owner, methods = _names(row)
     if isinstance(row, SourceSpec):
         predicate, kinds, index = "sourceModel", [row.kind], row.param_index

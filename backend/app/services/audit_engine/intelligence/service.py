@@ -22,8 +22,14 @@ NAV_ACTIONS = {"goto_definition", "find_references", "find_implementations", "ca
 class CodeIntelligenceService:
     """Index reads are synchronous. Sandbox searches, navigation and shutdown are asynchronous."""
 
-    def __init__(self, index: CodeIndex, sandbox: SandboxProtocol, *, lsp: LSPBridge | None = None,
-                 exclude_patterns: Collection[str] = ()):
+    def __init__(
+        self,
+        index: CodeIndex,
+        sandbox: SandboxProtocol,
+        *,
+        lsp: LSPBridge | None = None,
+        exclude_patterns: Collection[str] = (),
+    ):
         self.index = index
         self.search = SandboxSearchEngine(sandbox, exclude_patterns)
         languages = index.get_repo_map().languages
@@ -84,7 +90,9 @@ class CodeIntelligenceService:
         if mode == "rg":
             return await self.search.rg_search(query, max_results=max_results, **options)
         if mode == "fts":
-            return await self.index.read_in_thread(CodeIndex.fts_search, query, limit=max_results, **options)
+            return await self.index.read_in_thread(
+                CodeIndex.fts_search, query, limit=max_results, **options
+            )
         raise ValueError(f"Unknown search mode: {mode}")
 
     async def ast_search(
@@ -220,7 +228,7 @@ class CodeIntelligenceService:
         direction: str = "both",
         depth: int = 1,
         limit: int = 80,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Return backend_used and results (a tree for hierarchy, a list for other actions)."""
         if action not in NAV_ACTIONS:
             raise ValueError(f"Unknown navigation action: {action}")
@@ -250,7 +258,7 @@ class CodeIntelligenceService:
                         }
         definitions = self.index.goto_definition(symbol_name or "", path, qualifier)
         target = definitions[0] if definitions else None
-        result: list[dict[str, Any]] | dict
+        result: list[dict[str, Any]] | dict[str, Any]
         if action == "goto_definition":
             result = [asdict(s) for s in definitions[:limit]]
         elif action == "find_implementations":

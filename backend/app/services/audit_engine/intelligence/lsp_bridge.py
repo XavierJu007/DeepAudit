@@ -55,12 +55,12 @@ for proc in Path('/proc').iterdir():
 """
 
 
-def encode_frame(message: dict) -> bytes:
+def encode_frame(message: dict[str, Any]) -> bytes:
     body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 
-async def read_frame(reader: asyncio.StreamReader) -> dict:
+async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
     headers = await reader.readuntil(b"\r\n\r\n")
     lengths = []
     for header in headers.split(b"\r\n"):
@@ -102,13 +102,13 @@ class _Session:
         # Only non-BMP offsets are needed to translate subsequent Unicode columns to UTF-16.
         self.opened: dict[str, dict[int, list[int]]] = {}
 
-    async def send(self, message: dict) -> None:
+    async def send(self, message: dict[str, Any]) -> None:
         assert self.process is not None and self.process.stdin is not None  # Set by start().
         writer = self.process.stdin
         writer.write(encode_frame({"jsonrpc": "2.0", **message}))
         await writer.drain()
 
-    async def request(self, method: str, params: dict | None = None) -> Any:
+    async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
         async with asyncio.timeout(self.timeout):
             self.sequence += 1
             request_id = self.sequence
@@ -124,7 +124,7 @@ class _Session:
                         raise _ResponseError(str(message["error"]))
                     return message["result"]
 
-    async def reply(self, message: dict) -> None:
+    async def reply(self, message: dict[str, Any]) -> None:
         method = message["method"]
         response: dict[str, object]
         if method == "workspace/configuration":
@@ -203,7 +203,7 @@ async def _drain_and_wait(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
-def _hierarchy_node(item: dict) -> dict | None:
+def _hierarchy_node(item: dict[str, Any]) -> dict[str, Any] | None:
     path = uri_path(item["uri"])
     if path is None:
         return None
@@ -218,8 +218,8 @@ def _hierarchy_node(item: dict) -> dict | None:
 
 
 async def _hierarchy(
-    session: _Session, params: dict, direction: str, depth: int, max_nodes: int
-) -> dict | None:
+    session: _Session, params: dict[str, Any], direction: str, depth: int, max_nodes: int
+) -> dict[str, Any] | None:
     items = await session.request("textDocument/prepareCallHierarchy", params)
     if not items or max_nodes < 1:
         return None

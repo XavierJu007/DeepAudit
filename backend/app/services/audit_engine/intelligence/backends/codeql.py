@@ -11,6 +11,7 @@ import tarfile
 import time
 from collections.abc import Iterator
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import regex
@@ -20,7 +21,8 @@ from ...sandbox import SandboxProtocol
 from ...sandbox.analysis_cache import AnalysisCacheManager
 from ...sast.normalizer import _sarif_path, normalize_sarif
 from ...sast.runner import check_result
-from ._codeql_models import LANGUAGE_IDS, MODEL_PACK, compile_mad_extension_pack, pack_language
+from ._codeql_models import LANGUAGE_IDS, MODEL_PACK, pack_language
+from ._codeql_models import compile_mad_extension_pack as compile_mad_extension_pack
 from .base import (
     FlowStep,
     ProjectTaintSpec,
@@ -41,7 +43,7 @@ _EMPTY_REPORT = '{"version":"2.1.0","runs":[]}'
 _COMPILED = {"cpp", "csharp", "java-kotlin", "go"}
 
 
-def _indexed(entry: dict, table: list) -> dict:
+def _indexed(entry: dict[str, Any], table: list[dict[str, Any]]) -> dict[str, Any]:
     if "index" not in entry:
         return entry
     index = entry["index"]
@@ -50,7 +52,7 @@ def _indexed(entry: dict, table: list) -> dict:
     return {**table[index], **entry}
 
 
-def _step(loc: dict, run: dict) -> FlowStep:
+def _step(loc: dict[str, Any], run: dict[str, Any]) -> FlowStep:
     physical = loc["physicalLocation"]
     uri = _sarif_path(physical["artifactLocation"], run)
     if uri.startswith("file:"):
@@ -76,7 +78,9 @@ def _step(loc: dict, run: dict) -> FlowStep:
     return flow_step(uri, line, label or code, code)
 
 
-def _rule(item: dict, tool: dict, by_id: dict[str, dict]) -> dict:
+def _rule(
+    item: dict[str, Any], tool: dict[str, Any], by_id: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
     # SARIF may reference a descriptor by ID or by index within a query pack.
     reference = item.get("rule", {})
     rule_id = item.get("ruleId") or reference.get("id")
@@ -91,7 +95,9 @@ def _rule(item: dict, tool: dict, by_id: dict[str, dict]) -> dict:
     return {"id": rule_id or component["name"]}
 
 
-def _sarif_paths(report: dict, warnings: list[str]) -> Iterator[tuple[list[FlowStep], SastSignal]]:
+def _sarif_paths(
+    report: dict[str, Any], warnings: list[str]
+) -> Iterator[tuple[list[FlowStep], SastSignal]]:
     if report.get("version") != "2.1.0" or not isinstance(report.get("runs"), list):
         raise ValueError("Expected a SARIF 2.1.0 report with runs")
     for run in report["runs"]:

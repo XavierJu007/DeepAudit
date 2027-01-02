@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
+from typing import Any
 
 from ..sandbox import ExecResult, SandboxProtocol
 from .indexer import EXCLUDE_DIRS, excluded_path, normalized_exclude_patterns
@@ -104,7 +105,7 @@ async def workspace_files(
     return result.stdout.rstrip("\0").split("\0") if result.stdout else []
 
 
-def json_events(result: ExecResult) -> Iterator[dict]:
+def json_events(result: ExecResult) -> Iterator[dict[str, Any]]:
     """Decode complete NDJSON records even when the sandbox bounded the output."""
     data = result.stdout
     if result.truncated and not data.endswith("\n"):
@@ -114,7 +115,7 @@ def json_events(result: ExecResult) -> Iterator[dict]:
             yield json.loads(line)
 
 
-def _rg_bytes(field: dict) -> bytes:
+def _rg_bytes(field: dict[str, Any]) -> bytes:
     return field["text"].encode() if "text" in field else base64.b64decode(field["bytes"])
 
 
@@ -128,7 +129,9 @@ def _context(lines: dict[int, str], start: int, step: int, count: int) -> list[s
     return result[::-1] if step < 0 else result
 
 
-def _rg_hits(result: ExecResult, limit: int, context: int, excluded: Callable[[str], bool]) -> list[SearchHit]:
+def _rg_hits(
+    result: ExecResult, limit: int, context: int, excluded: Callable[[str], bool]
+) -> list[SearchHit]:
     lines: dict[str, dict[int, str]] = {}
     matches: list[tuple[str, int, int]] = []
     for event in json_events(result):
@@ -159,7 +162,7 @@ def _rg_hits(result: ExecResult, limit: int, context: int, excluded: Callable[[s
     ]
 
 
-def ast_match(item: dict) -> AstMatch:
+def ast_match(item: dict[str, Any]) -> AstMatch:
     start, end = item["range"]["start"], item["range"]["end"]
     captures = item.get("metaVariables", {})
     variables = {key: node["text"] for key, node in captures.get("single", {}).items()}
@@ -184,7 +187,9 @@ class SandboxSearchEngine:
 
     def _excluded(self, relative: str) -> bool:
         path = PurePosixPath(relative)
-        return any(excluded_path(p.as_posix(), self.exclude_patterns) for p in (path, *path.parents))
+        return any(
+            excluded_path(p.as_posix(), self.exclude_patterns) for p in (path, *path.parents)
+        )
 
     async def rg_search(
         self,
@@ -222,17 +227,32 @@ class SandboxSearchEngine:
             cmd.extend(["--glob", excluded])
         cmd.extend(["-e", query, "--", path])
         result = await self.sandbox.exec(cmd, max_output_bytes=SEARCH_OUTPUT_BYTES)
-        if (is_regex and not result.timed_out and result.exit_code == 2
-                and "unrecognized escape sequence" in result.stderr.lower()):
+        if (
+            is_regex
+            and not result.timed_out
+            and result.exit_code == 2
+            and "unrecognized escape sequence" in result.stderr.lower()
+        ):
             cleaned_query = re.sub(r"\\(['\"/])", r"\1", query)
             if cleaned_query != query:
                 cmd[-3] = cleaned_query
                 result = await self.sandbox.exec(cmd, max_output_bytes=SEARCH_OUTPUT_BYTES)
-        if (is_regex and not result.timed_out and result.exit_code == 2
-                and any(hint in result.stderr.lower() for hint in ("look-around", "not supported", "pcre2"))):
-            result = await self.sandbox.exec(["rg", "--pcre2", *cmd[1:]], max_output_bytes=SEARCH_OUTPUT_BYTES)
+        if (
+            is_regex
+            and not result.timed_out
+            and result.exit_code == 2
+            and any(
+                hint in result.stderr.lower() for hint in ("look-around", "not supported", "pcre2")
+            )
+        ):
+            result = await self.sandbox.exec(
+                ["rg", "--pcre2", *cmd[1:]], max_output_bytes=SEARCH_OUTPUT_BYTES
+            )
         if result.timed_out or result.exit_code not in (0, 1):
-            if is_regex and any(error in result.stderr.lower() for error in ("regex parse error", "pcre2: error compiling")):
+            if is_regex and any(
+                error in result.stderr.lower()
+                for error in ("regex parse error", "pcre2: error compiling")
+            ):
                 raise InvalidSearchRegex(result.stderr)
             raise RuntimeError(result.stderr.strip() or "ripgrep search failed")
         hits = _rg_hits(result, max_results, context_lines, self._excluded)

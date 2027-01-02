@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 SymbolKind = Literal[
     "function", "method", "class", "interface", "struct", "route", "module", "query"
@@ -78,5 +78,5 @@ class RepoMapSummary:
     total_call_edges: int
     languages: dict[str, int]
     frameworks: list[str]
-    top_directories: list[dict]
+    top_directories: list[dict[str, Any]]
     high_risk_files: list[FileRecord]

@@ -143,7 +143,12 @@ class Resolver:
         return self.db.execute("SELECT * FROM imports WHERE file_path=?", (path,)).fetchall()
 
     def _candidates(
-        self, name: str, group: str, where: str = "", params: tuple = (), default: bool = False
+        self,
+        name: str,
+        group: str,
+        where: str = "",
+        params: tuple[str, ...] = (),
+        default: bool = False,
     ) -> list[sqlite3.Row]:
         condition = "is_default=1" if default else "name=?"
         keys = () if default else (name,)
