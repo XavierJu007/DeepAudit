@@ -319,7 +319,7 @@ async def get_stats(
     # System admins can have instance-wide scope. Aggregate in SQL without materializing
     # every issue, finding or task ID in the API process.
     visible = accessible_projects_filter(current_user, scope=scope)
-    project_ids = select(Project.id).where(visible)
+    active_project_ids = select(Project.id).where(visible, Project.is_active.is_(True))
     total_projects, active_projects = (
         await db.execute(
             select(func.count(Project.id), func.count().filter(Project.is_active.is_(True))).where(
@@ -328,8 +328,8 @@ async def get_stats(
         )
     ).one()
 
-    audit_scope = AuditTask.project_id.in_(project_ids)
-    agent_scope = AgentTask.project_id.in_(project_ids)
+    audit_scope = AuditTask.project_id.in_(active_project_ids)
+    agent_scope = AgentTask.project_id.in_(active_project_ids)
     tasks = union_all(
         select(AuditTask.status, AuditTask.quality_score).where(audit_scope),
         select(AgentTask.status, AgentTask.quality_score).where(agent_scope),

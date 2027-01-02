@@ -108,7 +108,10 @@ async def build_model_prompt_comparison(
     stmt = (
         select(AgentTask)
         .join(Project, AgentTask.project_id == Project.id)
-        .where(accessible_projects_filter(current_user))
+        .where(
+            accessible_projects_filter(current_user),
+            Project.is_active.is_(True),
+        )
     )
     if clean_project_id is not None:
         stmt = stmt.where(AgentTask.project_id == clean_project_id)

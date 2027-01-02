@@ -189,7 +189,10 @@ async def list_tasks(
     scope: Annotated[Literal["mine", "all"], Query()] = "all",
 ) -> Any:
     """List tasks in accessible projects."""
-    projects = select(Project.id).where(accessible_projects_filter(current_user, scope=scope))
+    projects = select(Project.id).where(
+        accessible_projects_filter(current_user, scope=scope),
+        Project.is_active.is_(True),
+    )
     query = (
         select(AuditTask)
         .options(selectinload(AuditTask.project))
@@ -244,7 +247,10 @@ async def get_task_stats(
         select(AuditIssue.issue_type, func.count())
         .join(AuditTask, AuditIssue.task_id == AuditTask.id)
         .join(Project, AuditTask.project_id == Project.id)
-        .where(accessible_projects_filter(current_user))
+        .where(
+            accessible_projects_filter(current_user),
+            Project.is_active.is_(True),
+        )
         .group_by(AuditIssue.issue_type)
     )
     issues_by_type: dict[str, int] = {}
@@ -257,6 +263,7 @@ async def get_task_stats(
         .join(Project, AgentTask.project_id == Project.id)
         .where(
             accessible_projects_filter(current_user),
+            Project.is_active.is_(True),
             or_(
                 AgentFinding.critic_verdict.is_(None),
                 AgentFinding.critic_verdict != CriticVerdict.REJECTED_FP,
@@ -280,7 +287,10 @@ async def get_usage_summary(
     current_user: User = Depends(deps.get_current_user),
 ) -> UsageSummarySchema:
     """Aggregate token, cache hit rate, cost, and duration across accessible scan & agent tasks."""
-    projects = select(Project.id).where(accessible_projects_filter(current_user))
+    projects = select(Project.id).where(
+        accessible_projects_filter(current_user),
+        Project.is_active.is_(True),
+    )
     audit_rows = (
         await db.execute(
             select(

@@ -1131,7 +1131,14 @@ async def _task_responses(db: AsyncSession, tasks: Sequence[AgentTask]) -> list[
 
 
 async def list_agent_tasks(project_id: str | None=None, status: str | None=None, skip: int=Query(0, ge=0), limit: int=Query(20, ge=1, le=100), db: AsyncSession=Depends(get_db), current_user: User=Depends(deps.get_current_user), scope: Annotated[Literal['mine', 'all'], Query()]='all') -> Any:
-    stmt = select(AgentTask).join(Project, AgentTask.project_id == Project.id).where(_at_attr('accessible_projects_filter', accessible_projects_filter)(current_user, scope=scope))
+    stmt = (
+        select(AgentTask)
+        .join(Project, AgentTask.project_id == Project.id)
+        .where(
+            _at_attr('accessible_projects_filter', accessible_projects_filter)(current_user, scope=scope),
+            Project.is_active.is_(True),
+        )
+    )
     if project_id:
         stmt = stmt.where(AgentTask.project_id == project_id)
     if status:
