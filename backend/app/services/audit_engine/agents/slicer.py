@@ -167,11 +167,14 @@ def _merge(
 ) -> AuditSlice:
     files = sorted(left.target_files + right.target_files)
     kind = left.slice_type if left.slice_type == right.slice_type else "entrypoint_module"
-    label = _domain_slice_label(audit_domain) or {
-        "sast_cluster": "SAST review",
-        "sink_family": "Related sinks",
-        "entrypoint_module": "Module review",
-    }[kind]
+    label = (
+        _domain_slice_label(audit_domain)
+        or {
+            "sast_cluster": "SAST review",
+            "sink_family": "Related sinks",
+            "entrypoint_module": "Module review",
+        }[kind]
+    )
     return AuditSlice(
         slice_id=_key("coalesced", kind, left.priority, *files),
         slice_type=kind,
@@ -287,7 +290,7 @@ def _add_hotspot_priorities(
 
 
 def _recon_priorities(
-    recon_model: dict | None,
+    recon_model: dict[str, Any] | None,
     valid_files: set[str],
     *,
     audit_domain: str = "security",
@@ -368,9 +371,7 @@ class RiskWeightedSlicer:
         if max_slices is not None and max_slices < 0:
             raise ValueError("max_slices must be non-negative")
         self.audit_profile = (
-            audit_profile
-            if audit_profile in {"quick", "standard", "deep", "ensemble"}
-            else "deep"
+            audit_profile if audit_profile in {"quick", "standard", "deep", "ensemble"} else "deep"
         )
         self.cap = max_slices
         self.audit_domain = normalize_audit_domain(audit_domain, "security")
@@ -383,13 +384,13 @@ class RiskWeightedSlicer:
         *,
         p0_signals: Collection[str] = (),
         target_files: Collection[str] | None = None,
-        recon_model: dict | None = None,
+        recon_model: dict[str, Any] | None = None,
         call_chains: Iterable[object] | None = None,
         coverage_ledger: Any = None,
         truth_anomalies: Collection[str] = (),
-        second_order_seeds: Iterable[dict] = (),
-        business_logic_seeds: Iterable[dict] = (),
-        fullstack_seeds: Iterable[dict] = (),
+        second_order_seeds: Iterable[dict[str, Any]] = (),
+        business_logic_seeds: Iterable[dict[str, Any]] = (),
+        fullstack_seeds: Iterable[dict[str, Any]] = (),
         audit_domain: str | None = None,
     ) -> list[AuditSlice]:
         second_order_seed_list = list(second_order_seeds or ())
@@ -913,8 +914,8 @@ class RiskWeightedSlicer:
             if not ordered_files:
                 return items
             if is_security_small_repo:
-                scope_files = (
-                    set(ordered_files) | (required or (non_test_sources | template_signal_files))
+                scope_files = set(ordered_files) | (
+                    required or (non_test_sources | template_signal_files)
                 )
                 if len(scope_files) > 12:
                     return items
@@ -966,7 +967,11 @@ class RiskWeightedSlicer:
                         item_entries_by_file[path].add(focus_hint)
                     for sig_id in item.signal_ids:
                         owner_path = known_signals.get(sig_id)
-                        if owner_path is None or owner_path not in file_priority or owner_path == path:
+                        if (
+                            owner_path is None
+                            or owner_path not in file_priority
+                            or owner_path == path
+                        ):
                             item_signals_by_file[path].add(sig_id)
             coalesced: list[AuditSlice] = []
             for prio, chunk in chunk_groups:
@@ -1091,9 +1096,7 @@ class RiskWeightedSlicer:
             ):
                 add(
                     "sast_cluster",
-                    f"{domain_label}: {directory}"
-                    if domain_label
-                    else f"{family} in {directory}",
+                    f"{domain_label}: {directory}" if domain_label else f"{family} in {directory}",
                     chunk,
                     min(ranks[p] for p in chunk),
                 )
@@ -1118,7 +1121,9 @@ class RiskWeightedSlicer:
 
         sinks: defaultdict[tuple[str, str], list[str]] = defaultdict(list)
         for path, record in risk.items():
-            sink_family = next((_FAMILIES[tag] for tag in _FAMILIES if tag in record.risk_tags), None)
+            sink_family = next(
+                (_FAMILIES[tag] for tag in _FAMILIES if tag in record.risk_tags), None
+            )
             if sink_family and path not in entries and path not in by_file:
                 sinks[_module(path), sink_family].append(path)
         for (directory, sink_family_name), paths in sorted(sinks.items()):
@@ -1277,7 +1282,7 @@ class RiskWeightedSlicer:
 
     def variants(
         self,
-        snapshot: dict,
+        snapshot: dict[str, Any],
         initial: list[AuditSlice],
     ) -> list[tuple[str, AuditSlice]]:
         """Attribute new matches to their discovering hunter and account for both budgets."""

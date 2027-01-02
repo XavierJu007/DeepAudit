@@ -37,7 +37,7 @@ class AuditTokenBudget(TokenBudget):
                 f"Task cost budget exhausted (${self.cost_usd:.4f} >= ${self.max_cost_usd:.4f})"
             )
 
-    def snapshot(self, agent_id: str | None = None) -> dict:
+    def snapshot(self, agent_id: str | None = None) -> dict[str, Any]:
         return {
             **super().snapshot(agent_id),
             "cost_known": self.cost_known,
@@ -48,7 +48,7 @@ class AuditTokenBudget(TokenBudget):
             ),
         }
 
-    def restore(self, snapshot: dict, *, allow_cap_increase: bool = False) -> None:
+    def restore(self, snapshot: dict[str, Any], *, allow_cap_increase: bool = False) -> None:
         super().restore(snapshot, allow_cap_increase=allow_cap_increase)
         max_cost = snapshot.get("max_cost_usd")
         if max_cost is not None and not allow_cap_increase:
@@ -120,10 +120,10 @@ class AuditGateway(LLMGateway):
         self,
         role: ModelRole,
         agent_id: str,
-        messages: list[dict],
+        messages: list[dict[str, Any]],
         *,
-        tools: list[dict] | None = None,
-        tool_choice: str | dict | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,

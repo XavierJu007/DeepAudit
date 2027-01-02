@@ -526,7 +526,7 @@ class _AssignedSubmission(SubmitArtifactTool):
                 _SandboxVerifierSubmission if evidence is not None else _StaticVerifierSubmission
             )
 
-    def to_openai_schema(self) -> dict:
+    def to_openai_schema(self) -> dict[str, Any]:
         schema = super().to_openai_schema()
         if self.ctx.role == "verifier":
             defs = schema.get("function", {}).get("parameters", {}).get("$defs", {})
@@ -605,9 +605,7 @@ class _AssignedSubmission(SubmitArtifactTool):
                             "incomplete_chain",
                             "Order the cited hops from the external source to the sink.",
                         )
-                elif chain and [step.step for step in chain] != sorted(
-                    step.step for step in chain
-                ):
+                elif chain and [step.step for step in chain] != sorted(step.step for step in chain):
                     return ToolExecutionResult.failure(
                         "incomplete_chain",
                         "Order diagnostic evidence steps sequentially.",
@@ -714,7 +712,7 @@ class _AssignedSubmission(SubmitArtifactTool):
         return await super().execute(args)
 
 
-class _HunterSubmissionTool(BaseAuditTool):
+class _HunterSubmissionTool(BaseAuditTool[FindingInput | SliceComplete]):
     read_only = False
     artifact_type: Literal["candidate_finding", "slice_complete"]
 

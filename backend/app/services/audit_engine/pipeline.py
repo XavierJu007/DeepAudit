@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, DirectoryPath, Field, field_validato
 from app.services.llm import LLMService
 
 from .agents.prompts import normalize_output_language
-from .blackboard import AuditSlice, CandidateFinding, SastSignal
+from .blackboard import AuditSlice as AuditSlice
+from .blackboard import CandidateFinding, SastSignal
 from .runtime import TaskEventBus
 from .runtime.gateway import ModelRole
 
@@ -84,7 +85,7 @@ class AuditPipelineConfig(BaseModel):
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     tool_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     agent_timeout_seconds: float | None = Field(default=1800, gt=0, allow_inf_nan=False)
-    resume_state: dict | None = None
+    resume_state: dict[str, Any] | None = None
     max_auto_retries: int = Field(default=1, ge=0, le=3)
     auto_retry_backoff_seconds: float = Field(default=3.0, ge=0.0, le=60.0)
     raise_on_error: bool = False
@@ -122,7 +123,7 @@ class AuditPipelineConfig(BaseModel):
         return value or None
 
 
-def _compact_agent_checkpoint(ckpt: dict, status: str = "completed") -> dict:
+def _compact_agent_checkpoint(ckpt: dict[str, Any], status: str = "completed") -> dict[str, Any]:
     return {
         "version": ckpt.get("version", 1),
         "task_id": ckpt.get("task_id"),
@@ -149,9 +150,9 @@ class AgentTreeNodeRecord(BaseModel):
     findings_count: int = 0
     duration_ms: int = 0
     result_summary: str = ""
-    checkpoint_state: dict = Field(default_factory=dict)
+    checkpoint_state: dict[str, Any] = Field(default_factory=dict)
 
-    def orchestrator_checkpoint(self) -> dict:
+    def orchestrator_checkpoint(self) -> dict[str, Any]:
         ckpt = self.checkpoint_state
         if self.agent_id != "orchestrator" and (
             (self.role == "hunter" and self.slice_id is not None)
@@ -171,7 +172,7 @@ class AuditCoverage(BaseModel):
     findings_rejected_fp: int = 0
     degraded: bool = False
     degraded_reason: str | None = None
-    engine_selection: dict | None = None
+    engine_selection: dict[str, Any] | None = None
 
 
 class AuditUsage(BaseModel):
@@ -187,8 +188,8 @@ class AuditPipelineResult(BaseModel):
     task_id: str
     phase: Phase
     status: AuditStatus
-    repo_stats: dict
-    blackboard_notes: dict
+    repo_stats: dict[str, Any]
+    blackboard_notes: dict[str, Any]
     slices: list[AuditSlice]
     signals: list[SastSignal]
     findings: list[CandidateFinding]
@@ -201,8 +202,8 @@ class AuditPipelineResult(BaseModel):
 
 
 StateSync = Callable[[AuditPipelineResult], Awaitable[None]]
-CheckpointSaver = Callable[[dict], Awaitable[None]]
-SteeringCheck = Callable[[Phase], Awaitable[list[dict]]]
+CheckpointSaver = Callable[[dict[str, Any]], Awaitable[None]]
+SteeringCheck = Callable[[Phase], Awaitable[list[dict[str, Any]]]]
 
 # Task-scoped steering hook bound by background task runners that cannot change
 # external provider/persistence signatures.
