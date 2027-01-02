@@ -1,0 +1,14 @@
+{
+  "case_id": "ts_nextjs_safe_guarded_control",
+  "kind": "negative_control",
+  "language": "typescript",
+  "framework": "nextjs",
+  "category": "safe_control",
+  "expected_cwes": [],
+  "expected_rule_prefixes": [],
+  "requires_call_chain": false,
+  "min_chain_hops": 0,
+  "entrypoint_hint": "app/api/reports/route.ts:POST",
+  "sink_hint": "src/repositories/report_repo.ts:listTenantReports",
+  "description": "Authenticated Next.js routes and server component enforcing parameterized SQL and a strict HTTPS host allowlist."
+}

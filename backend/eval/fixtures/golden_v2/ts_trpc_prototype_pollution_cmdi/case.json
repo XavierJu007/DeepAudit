@@ -1,0 +1,14 @@
+{
+  "case_id": "ts_trpc_prototype_pollution_cmdi",
+  "kind": "true_positive",
+  "language": "typescript",
+  "framework": "trpc",
+  "category": "prototype_pollution_cmdi",
+  "expected_cwes": ["CWE-1321", "CWE-78"],
+  "expected_rule_prefixes": ["js-proto-", "ast-js-cmdi-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "src/server/router.ts:runExportJob",
+  "sink_hint": "src/lib/command_runner.ts:executeExportCommand",
+  "description": "tRPC mutation delegates untrusted options through export service into recursive bracket merge and shell command execution."
+}

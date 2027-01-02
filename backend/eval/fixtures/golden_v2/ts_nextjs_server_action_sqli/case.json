@@ -1,0 +1,14 @@
+{
+  "case_id": "ts_nextjs_server_action_sqli",
+  "kind": "true_positive",
+  "language": "typescript",
+  "framework": "nextjs",
+  "category": "sqli",
+  "expected_cwes": ["CWE-89"],
+  "expected_rule_prefixes": ["js-sqli-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 2,
+  "entrypoint_hint": "app/orders/actions.ts:searchCustomerOrders",
+  "sink_hint": "src/repositories/order_repo.ts:queryOrdersByDepartment",
+  "description": "Next.js Server Action passes user department input through a service helper into Prisma $queryRawUnsafe interpolation."
+}

@@ -1,0 +1,14 @@
+{
+  "case_id": "ts_express_promise_ssrf_chain",
+  "kind": "true_positive",
+  "language": "typescript",
+  "framework": "express",
+  "category": "ssrf",
+  "expected_cwes": ["CWE-918"],
+  "expected_rule_prefixes": ["v34-web-ssrf-", "js-ssrf-"],
+  "requires_call_chain": true,
+  "min_chain_hops": 3,
+  "entrypoint_hint": "src/routes/preview_route.ts:handlePreviewRequest",
+  "sink_hint": "src/clients/outbound_client.ts:dispatchPreviewFetch",
+  "description": "Express POST handler flows through a multi-hop Promise .then() pipeline into an unvalidated outbound fetch call."
+}
