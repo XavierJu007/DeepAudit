@@ -49,6 +49,7 @@ class _FakeCSharpGraph:
         self._bridge_guards: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self._bridge_metadata: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.edges: list[dict[str, Any]] = []
+        self._edge_keys: set[tuple[str, str, str]] = set()
         self._max_impls_per_interface = 8
 
     def add_class(
@@ -134,9 +135,13 @@ class _FakeCSharpGraph:
             return None
         return min(cands, key=lambda s: s.line_end - s.line_start)
 
-    def _resolve_type_ids(self, fp: str, tn: str, lf: str) -> list[str]:
-        ids = [cid for cid in self.classes_by_name.get(tn, ()) if self.symbols[cid].language == lf]
-        same = [cid for cid in ids if self.symbols[cid].file_path == fp]
+    def _resolve_type_ids(self, file_path: str, type_name: str, lang_family: str) -> list[str]:
+        ids = [
+            cid
+            for cid in self.classes_by_name.get(type_name, ())
+            if self.symbols[cid].language == lang_family
+        ]
+        same = [cid for cid in ids if self.symbols[cid].file_path == file_path]
         return same or ids
 
     def add_bridge_edge(
@@ -151,20 +156,20 @@ class _FakeCSharpGraph:
         upgrade_direct: bool = False,
         record_middleware: bool = False,
     ) -> bool:
-        row = {
-            "src_id": src_id,
-            "dst_id": dst_id,
-            "edge_kind": edge_kind,
-            "line": line,
-            "confidence": confidence,
-            "detail": detail,
-            "upgrade_direct": upgrade_direct,
-        }
-        if not any(
-            e["src_id"] == src_id and e["dst_id"] == dst_id and e["edge_kind"] == edge_kind
-            for e in self.edges
-        ):
-            self.edges.append(row)
+        key = (src_id, dst_id, edge_kind)
+        if key not in self._edge_keys:
+            self._edge_keys.add(key)
+            self.edges.append(
+                {
+                    "src_id": src_id,
+                    "dst_id": dst_id,
+                    "edge_kind": edge_kind,
+                    "line": line,
+                    "confidence": confidence,
+                    "detail": detail,
+                    "upgrade_direct": upgrade_direct,
+                }
+            )
         if record_middleware and dst_id not in self._route_middleware[src_id]:
             self._route_middleware[src_id].append(dst_id)
         return True
@@ -210,8 +215,8 @@ class _MinimalAddEdgeGraph:
     def _enclosing_symbol(self, file_path: str, line: int) -> Any:
         return None
 
-    def _resolve_type_ids(self, fp: str, tn: str, lf: str) -> list[str]:
-        return list(self.classes_by_name.get(tn, ()))
+    def _resolve_type_ids(self, file_path: str, type_name: str, lang_family: str) -> list[str]:
+        return list(self.classes_by_name.get(type_name, ()))
 
     def _add_edge(self, edge: Any) -> bool:
         self.raw_edges.append(edge)
@@ -664,6 +669,7 @@ loop.MapGet("/safe", UserHandlers.Ping);
     assert (m_status.symbol_id, "GET", "/api/admin/status", "allow_anonymous") in routes
     assert (m_ord_get.symbol_id, "GET", "/orders/{id}", "none") in routes
     assert (m_mt.symbol_id, "POST", "/orders", "authorized") in routes
+    assert (m_ping.symbol_id, "GET", "/loop/safe", "none") in routes
 
     # Group endpoint filter inherited by child routes
     assert m_ep_flt.symbol_id in g._route_middleware[m_delete.symbol_id]
@@ -1180,3 +1186,62 @@ def test_redos_64kb_all_regexes_and_full_bridge_under_50ms() -> None:
         )
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.05, f"apply_csharp_bridges took {elapsed * 1000:.1f}ms on {case_name}"
+
+
+def test_redos_64kb_nested_mapgroup_and_dense_metadata_under_50ms() -> None:
+    # 1. 60.5KB chained MapGroup (1000 groups) + 1000 routes
+    grp_lines = ['var g0 = a.MapGroup("/0");'] + [
+        f'var g{i} = g{i - 1}.MapGroup("/{i}");' for i in range(1, 1000)
+    ]
+    grp_lines += [f'g999.MapGet("/r{i}", H.M);' for i in range(1000)]
+    g1 = _FakeCSharpGraph()
+    g1.add_class("H.cs", "H", 1, 2)
+    g1.add_method("H.cs", "H", "M", 1, 2)
+    t0 = time.perf_counter()
+    apply_csharp_bridges(
+        g1,
+        file_lines={"Program.cs": grp_lines, "H.cs": ["class H { void M() {} }"]},
+        syms_by_file={"Program.cs": [], "H.cs": list(g1.by_file["H.cs"])},
+    )
+    dt1 = time.perf_counter() - t0
+    assert dt1 < 0.05, f"nested MapGroup chain took {dt1 * 1000:.1f}ms"
+    assert len(g1._bridge_metadata["aspnet_routes"]) == 1000
+
+    # 2. 64KB 2850 distinct Minimal API routes (tests O(1) ctx.meta & ctx.eps dedup)
+    route_lines = [f'a.MapGet("/{i}", H.M);' for i in range(2850)]
+    g2 = _FakeCSharpGraph()
+    g2.add_class("H.cs", "H", 1, 2)
+    g2.add_method("H.cs", "H", "M", 1, 2)
+    t0 = time.perf_counter()
+    apply_csharp_bridges(
+        g2,
+        file_lines={"Program.cs": route_lines, "H.cs": ["class H { void M() {} }"]},
+        syms_by_file={"Program.cs": [], "H.cs": list(g2.by_file["H.cs"])},
+    )
+    dt2 = time.perf_counter() - t0
+    assert dt2 < 0.05, f"2850 MapGet routes took {dt2 * 1000:.1f}ms"
+    assert len(g2._bridge_metadata["aspnet_routes"]) == 2850
+
+    # 3. 64KB 2900 EF Core DbSet calls inside a single method
+    ef_body = [
+        "public class AppDbContext : DbContext { public DbSet<User> Users { get; set; } }",
+        "public class Repo {",
+        "    private readonly AppDbContext _db;",
+        "    public void Bulk(User u) {",
+        *["_db.Users.Add(u);" for _ in range(2900)],
+        "    }",
+        "}",
+    ]
+    g3 = _FakeCSharpGraph()
+    g3.add_class("Bulk.cs", "AppDbContext", 1, 1, signature="public class AppDbContext : DbContext")
+    g3.add_class("Bulk.cs", "Repo", 2, len(ef_body))
+    g3.add_method("Bulk.cs", "Repo", "Bulk", 4, len(ef_body), signature="public void Bulk(User u)")
+    t0 = time.perf_counter()
+    apply_csharp_bridges(
+        g3,
+        file_lines={"Bulk.cs": ef_body},
+        syms_by_file={"Bulk.cs": list(g3.by_file["Bulk.cs"])},
+    )
+    dt3 = time.perf_counter() - t0
+    assert dt3 < 0.05, f"2900 EF Core calls took {dt3 * 1000:.1f}ms"
+    assert len(g3._bridge_metadata["ef_core_dispatch"]) == 2900

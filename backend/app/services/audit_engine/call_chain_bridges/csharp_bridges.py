@@ -13,25 +13,29 @@ if TYPE_CHECKING:
     from typing import Protocol
 
     class _CSharpBridgeGraph(Protocol):
-        symbols: Mapping[str, Any]
-        by_file: Mapping[str, Sequence[str]]
-        classes_by_name: Mapping[str, Sequence[str]]
-        methods_by_class: Mapping[str, Mapping[str, Sequence[str]]]
-        class_impls: Mapping[str, list[str]]
-        _di_field_types: MutableMapping[tuple[str, str], list[str]]
-
+        @property
+        def symbols(self) -> Mapping[str, Any]: ...
+        @property
+        def by_file(self) -> Mapping[str, Sequence[str]]: ...
+        @property
+        def classes_by_name(self) -> Mapping[str, Sequence[str]]: ...
+        @property
+        def methods_by_class(self) -> Mapping[str, Mapping[str, Sequence[str]]]: ...
+        @property
+        def class_impls(self) -> Mapping[str, list[str]]: ...
+        @property
+        def _di_field_types(self) -> MutableMapping[tuple[str, str], list[str]]: ...
         def _find_preferred_symbol(self, from_file: str, name: str) -> str | None: ...
         def _enclosing_symbol(self, file_path: str, line: int) -> Any: ...
-        def _resolve_type_ids(self, fp: str, tn: str, lf: str) -> list[str]: ...
+        def _resolve_type_ids(self, fp: str, tn: str, lf: str, /) -> list[str]: ...
 
 
 _rc = re.compile
 _VarMap = Mapping[str, Sequence[str]]
 _Route = tuple[str, int, str, list[tuple[str, str]], tuple[list[str], int, str], list[str]]
 # Quantifier-free lexer for O(N) comment blanking.
-_TOK_RE = _rc(r'//|/\*|\*/|@\$"|@"|\\|\n|["\']')
-_ARG_TOK_RE = _rc(r'[\\"\'(),\[\]{}<>\n]')
-_NL_RE = _rc(r"\n")
+_TOK_RE, _NL_RE = _rc(r'//|/\*|\*/|@\$"|@"|\\|\n|["\']'), _rc(r"\n")
+_ARG_TOK_RE, _CTOR_RE = _rc(r'[\\"\'(),\[\]{}<>\n]'), _rc(r"\b(\w+)\s*=\s*(\w+)\s*(?:;|\?\?)")
 _ROUTE_RE = _rc(r'(?:\[|,)\s*Route\w{0,9}\s*\(\s*"([^"\n]{0,200})"\s*\)')
 _HTTP_P = r"(?:\[|,)\s*Http(Get|Post|Put|Delete|Patch|Head|Options)\w{0,9}(?:\(([^)\n]{0,200})\))?"
 _CTRL_RE = _rc(r"(?:\[|,)\s*(?:Api)?Controller\b|:[^:\{\n]{0,200}\bController(?:Base)?\b")
@@ -53,7 +57,6 @@ _CALL_RE = _rc(r"\b(?:(\w+)\.)?([A-Za-z_]\w*)(?:<[^<>\n]{0,120}>)?\s*\(")
 _FLD_P = r"^[ \t]*(?:private|protected|public|internal)\s+(?:readonly\s+|static\s+)*([\w.]{1,80}(?:<[^<>\n]{0,80}>)?)\??\s+(\w+)\s*(?:[;=]|\{\s*get\b)"
 _LP = r"^[ \t]*(?:var|([\w.]{1,80}(?:<[^<>\n]{0,80}>)?)\??)\s+(\w+)\s*=(?:\s*new\s+([\w.]{1,80}))?"
 _FIELD_RE, _LDECL_RE = _rc(_FLD_P, re.M), _rc(_LP, re.M)
-_CTOR_RE = _rc(r"\b(\w+)\s*=\s*(\w+)\s*(?:;|\?\?)")
 _PCTOR_RE = _rc(r"\b(?:class|record|struct)\s+\w+(?:<[^<>\n]{0,80}>)?\(([^)\n]{1,300})\)")
 _DBCTX_RE = _rc(r":[^:\{\n]{0,200}\b(?:Identity|App|Application)?DbContext\b")
 _TMPL_RE, _ATTR_STRIP_RE = _rc(r'\bTemplate\s*=\s*"([^"\n]{0,200})"'), _rc(r"\[[^\[\]\n]{0,120}\]")
@@ -68,9 +71,9 @@ _EF_D = "SaveChanges SaveChangesAsync Add AddAsync Update Remove Find FindAsync"
 _MW_S = "InvokeAsync Invoke OnActionExecutionAsync OnActionExecuting OnAuthorizationAsync OnAuthorization HandleRequirementAsync HandleAsync"
 _SKIP_CALLS, _SKIP_TYPES = frozenset(_SC.split()), frozenset(_ST.split())
 _EF_RAW = frozenset(("FromSqlRaw", "ExecuteSqlRaw", "ExecuteSqlRawAsync"))
-_EF_SAFE, _EF_DIRECT, _MW_METHS = frozenset(_EF_S.split()), frozenset(_EF_D.split()), _MW_S.split()
-_EF_OPS = _EF_RAW | _EF_SAFE | frozenset(_EF_Q.split())
-_VERBS = {f"Map{v.title()}": v for v in "GET POST PUT DELETE PATCH".split()}
+_EF_SAFE, _EF_DIRECT = frozenset(_EF_S.split()), frozenset(_EF_D.split())
+_EF_OPS, _MW_METHS = _EF_RAW | _EF_SAFE | frozenset(_EF_Q.split()), _MW_S.split()
+_VERBS = {f"Map{v}": v.upper() for v in "Get Post Put Delete Patch".split()}
 _VERBS["MapMethods"] = "METHODS"
 
 
@@ -157,9 +160,8 @@ def _parse_params(text: str, from_sig: bool = False) -> list[tuple[str, str]]:
 
 
 def _quoted_route(arg: str, named_ok: bool = False) -> str:
-    s = arg.lstrip()
-    if s.startswith(('"', '@"')) and (j := s.find('"', (i := s.find('"')) + 1)) > i:
-        return s[i + 1 : j]
+    if (s := arg.lstrip()).startswith(('"', '@"')):
+        return s[i + 1 : j] if (j := s.find('"', (i := s.find('"')) + 1)) > i else ""
     return m.group(1) if named_ok and (m := _TMPL_RE.search(s)) else ""
 
 
@@ -197,7 +199,9 @@ class _Ctx:
         self.mt: dict[tuple[bool, str], list[str]] = defaultdict(list)
         self.fields: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         self.gmw: list[tuple[str, str, int]] = []
-        self.eps: list[str] = []
+        self.eps: dict[str, None] = {}
+        self.meta_seen: dict[str, set[tuple[tuple[str, Any], ...]]] = defaultdict(set)
+        self.guard_seen: set[tuple[str, str, int, str]] = set()
 
     def _gmap(self, attr: str) -> MutableMapping[str, Any] | None:
         if isinstance(cur := getattr(self.g, attr, None), MutableMapping):
@@ -229,19 +233,21 @@ class _Ctx:
     def guard(self, sid: str, kind: str, rel: str, ln: int, det: str) -> None:
         if (sym := self.g.symbols.get(sid)) is None:
             return
+        lno, d = int(ln or sym.line_start), det[:160]
+        if (gk := (sid, kind, lno, d)) in self.guard_seen:
+            return
+        self.guard_seen.add(gk)
         if callable(fn := getattr(self.g, "add_bridge_guard", None)):
             fn(sid, kind=kind, file_path=rel, line=ln, symbol=sym.qualified_name, detail=det)
         elif (gm := self._gmap("_bridge_guards")) is not None:
-            lno, d, xs = int(ln or sym.line_start), det[:160], gm.setdefault(sid, [])
-            key = (kind, lno, d)
-            if not any((x.get("kind"), x.get("line"), x.get("detail")) == key for x in xs):
-                r = {"file_path": rel or sym.file_path, "line": lno, "symbol": sym.qualified_name}
-                xs.append(r | {"kind": kind, "detail": d})
+            r = {"file_path": rel or sym.file_path, "line": lno, "symbol": sym.qualified_name}
+            gm.setdefault(sid, []).append(r | {"kind": kind, "detail": d})
 
     def meta(self, bkt: str, item: dict[str, Any]) -> None:
         m = self._gmap("_bridge_metadata")
-        if m is not None and item not in (xs := m.setdefault(bkt, [])):
-            xs.append(item)
+        if m is not None and (key := tuple(item.items())) not in (seen := self.meta_seen[bkt]):
+            seen.add(key)
+            m.setdefault(bkt, []).append(item)
 
     def rtypes(self, rel: str, tn: str) -> list[str]:
         if not (c := _strip_type(tn)) or c in _SKIP_TYPES:
@@ -294,7 +300,7 @@ class _Ctx:
     def rec_route(self, tid: str, spec: _Route) -> None:
         rel, ln, ctrl, vps, (auths, aln, anon), flts = spec
         (sym := self.g.symbols[tid]).is_entrypoint = True
-        _push(self.eps, tid)
+        self.eps[tid] = None
         ast = "allow_anonymous" if anon else ("authorized" if auths else "none")
         for gk, gd in [("allow_anonymous", anon)] if anon else [("auth_check", a) for a in auths]:
             self.guard(tid, gk, rel, aln, gd)
@@ -425,39 +431,38 @@ def _apply_controllers(ctx: _Ctx, rel: str, syms: Sequence[Any], lines: Sequence
         is_ctrl = bool(_CTRL_RE.search(cb) or c_rm or cn.name.endswith("Controller"))
         c_auth, c_anon = _AUTH_RE.search(cb), bool(_ANON_RE.search(cb))
         c_flts = [f for a, b in _FLT_RE.findall(cb) if (f := _strip_type(a or b))]
-        for ml in ctx.g.methods_by_class.get(cn.symbol_id, {}).values():
-            for mid in ml:
-                ms = ctx.g.symbols[mid]
-                if ms.is_declaration or ms.name == cn.name:
-                    continue
-                mb, mln = _attr_blob(ms, lines)
-                if _NON_ACT_RE.search(mb):
-                    continue
-                hms, m_rm = list(_HTTP_RE.finditer(mb)), _ROUTE_RE.search(mb)
-                if (not hms and not m_rm) or (not is_ctrl and not hms):
-                    continue
-                cn.is_entrypoint = True
-                ma, man = _AUTH_RE.search(mb), bool(_ANON_RE.search(mb))
-                ea = man or (c_anon and ma is None)
-                ef = None if ea else (ma or c_auth)
-                ovr = " (overrides class [Authorize])" if c_auth else ""
-                anon = f"[AllowAnonymous]{ovr}" if ea else ""
-                sa = (ef.group(1) or "").strip() if ef else ""
-                auths = [f"[Authorize({sa})]" if sa else "[Authorize]"] if ef else []
-                mt, act = m_rm.group(1) if m_rm else "", ms.name.lower()
-                vps: list[tuple[str, str]] = []
-                for h in hms:
-                    rp = _join_route(c_pre, _quoted_route(h.group(2) or "", True) or mt)
-                    vps.append((h.group(1).upper(), re.sub(r"\[action\]", act, rp, flags=re.I)))
-                if not vps:
-                    vps = [("ANY", re.sub(r"\[action\]", act, _join_route(c_pre, mt), flags=re.I))]
-                flts = [*c_flts, *(f for a, b in _FLT_RE.findall(mb) if (f := _strip_type(a or b)))]
-                auth_t = (auths, mln if (ea or ma) else cln, anon)
-                ctx.rec_route(mid, (rel, ms.line_start, cn.name, vps, auth_t, flts))
+        mids = [m for ml in ctx.g.methods_by_class.get(cn.symbol_id, {}).values() for m in ml]
+        for mid in mids:
+            ms = ctx.g.symbols[mid]
+            if ms.is_declaration or ms.name == cn.name:
+                continue
+            mb, mln = _attr_blob(ms, lines)
+            if _NON_ACT_RE.search(mb):
+                continue
+            hms, m_rm = list(_HTTP_RE.finditer(mb)), _ROUTE_RE.search(mb)
+            if (not hms and not m_rm) or (not is_ctrl and not hms):
+                continue
+            cn.is_entrypoint = True
+            ma, man = _AUTH_RE.search(mb), bool(_ANON_RE.search(mb))
+            ea, ef = (m0 := man or (c_anon and ma is None)), None if m0 else (ma or c_auth)
+            ovr = " (overrides class [Authorize])" if c_auth else ""
+            anon = f"[AllowAnonymous]{ovr}" if ea else ""
+            sa = (ef.group(1) or "").strip() if ef else ""
+            auths = [f"[Authorize({sa})]" if sa else "[Authorize]"] if ef else []
+            mt, act = m_rm.group(1) if m_rm else "", ms.name.lower()
+            vps: list[tuple[str, str]] = []
+            for h in hms:
+                rp = _join_route(c_pre, _quoted_route(h.group(2) or "", True) or mt)
+                vps.append((h.group(1).upper(), re.sub(r"\[action\]", act, rp, flags=re.I)))
+            if not vps:
+                vps = [("ANY", re.sub(r"\[action\]", act, _join_route(c_pre, mt), flags=re.I))]
+            flts = [*c_flts, *(f for a, b in _FLT_RE.findall(mb) if (f := _strip_type(a or b)))]
+            auth_t = (auths, mln if (ea or ma) else cln, anon)
+            ctx.rec_route(mid, (rel, ms.line_start, cn.name, vps, auth_t, flts))
 
 
 def _apply_minimal_api(ctx: _Ctx, rel: str, cleaned: str, nls: Sequence[int]) -> None:
-    groups: dict[str, tuple[str, str, list[str], bool, list[str]]] = {}
+    groups: dict[str, tuple[str, bool, list[str], list[str]]] = {}
     for m in _MAP_RE.finditer(cleaned):
         recv, meth, op = m.group(1), m.group(2), m.end() - 1
         if meth != "MapGroup" and cleaned.find(",", op + 1, min(len(cleaned), op + 512)) < 0:
@@ -471,26 +476,22 @@ def _apply_minimal_api(ctx: _Ctx, rel: str, cleaned: str, nls: Sequence[int]) ->
         ca = [f"RequireAuthorization({s.strip()})" for s in _REQ_AUTH_RE.findall(tail)]
         can = ".AllowAnonymous(" in tail
         cf = [f for raw in _EP_FLT_RE.findall(tail) if (f := _strip_type(raw))]
+        p0, an0, a0, f0 = groups.get(recv, ("", False, [], []))
+        gp = p0 if len(p0) > 512 else _join_route(p0, seg, False)
         if meth == "MapGroup":
-            pre = cleaned[max(cleaned.rfind("\n", 0, m.start()) + 1, m.start() - 120) : m.start()]
-            if (p := pre.rstrip()).endswith("=") and (t := p[:-1].split()) and t[-1].isidentifier():
-                groups[t[-1]] = (recv, seg, ca, can, cf)
+            nl = cleaned.rfind("\n", ls := max(0, m.start() - 120), m.start())
+            pre = cleaned[nl + 1 if nl >= 0 else ls : m.start()].rstrip()
+            if pre.endswith("=") and (toks := pre[:-1].split()) and toks[-1].isidentifier():
+                gan = True if can else (False if ca else an0)
+                ga = [] if can else (list(dict.fromkeys([*a0, *ca]))[:16] if ca else a0)
+                gf = list(dict.fromkeys([*f0, *cf]))[:16] if cf else f0
+                groups[toks[-1]] = (gp, gan, ga, gf)
             continue
         if len(args) <= (hi := 2 if meth == "MapMethods" else 1):
             continue
-        h_arg, verb, chain, cur = args[hi].strip(), _VERBS.get(meth, "ANY"), list[str](), recv
-        while cur in groups and cur not in chain:
-            chain.append(cur)
-            cur = groups[cur][0]
-        gp, gan, ga, gf = "", False, list[str](), list[str]()
-        for gv in reversed(chain):
-            _, p0, a0, an0, f0 = groups[gv]
-            gp = _join_route(gp, p0, False) if p0 else gp
-            gan, ga = (True, []) if an0 else ((False, [*ga, *a0]) if a0 else (gan, ga))
-            gf.extend(f0)
-        path, encl = _join_route(gp, seg, False), ctx.g._enclosing_symbol(rel, ln)
-        eid, det = encl.symbol_id if encl else "", f"minimal_api:{verb} {path}"
-        targets: list[str] = []
+        h_arg, verb = args[hi].strip(), _VERBS.get(meth, "ANY")
+        eid = encl.symbol_id if (encl := ctx.g._enclosing_symbol(rel, ln)) else ""
+        det, targets = f"minimal_api:{verb} {gp}", list[str]()
         if "=>" in h_arg:
             pp, body = h_arg.split("=>", 1)
             lvars = {pn: [ct] for pn, pt in _parse_params(pp, True) if (ct := _strip_type(pt))}
@@ -505,10 +506,10 @@ def _apply_minimal_api(ctx: _Ctx, rel: str, cleaned: str, nls: Sequence[int]) ->
             targets.append(hid)
             if eid:
                 ctx.edge(eid, hid, "direct", ln, det, 0.92)
-        ea, ovr = can or (gan and not ca), " (overrides group RequireAuthorization)" if ga else ""
-        auth_t = ([] if ea else [*ga, *ca], ln, f"AllowAnonymous(){ovr}" if ea else "")
+        ea, ovr = can or (an0 and not ca), " (overrides group RequireAuthorization)" if a0 else ""
+        auth_t = ([] if ea else [*a0, *ca], ln, f"AllowAnonymous(){ovr}" if ea else "")
         for tid in dict.fromkeys(targets):
-            ctx.rec_route(tid, (rel, ln, "", [(verb, path)], auth_t, [*gf, *cf]))
+            ctx.rec_route(tid, (rel, ln, "", [(verb, gp)], auth_t, [*f0, *cf] if cf else f0))
 
 
 def apply_csharp_bridges(
@@ -546,9 +547,8 @@ def apply_csharp_bridges(
             if (ci := hdr.find(":")) >= 0:
                 bases = hdr[ci + 1 :].split("{", 1)[0].split(" where ", 1)[0]
                 for bt in _scan_args(f"({bases})", 0, "(", ")", min(len(bases) + 2, 256))[0]:
-                    for bid in ctx.rtypes(rel, bt):
-                        if bid != cid:
-                            _push(smap[cid], bid)
+                    for bid in (x for x in ctx.rtypes(rel, bt) if x != cid):
+                        _push(smap[cid], bid)
             if _DBCTX_RE.search(hdr):
                 ctx.dbctx.add(cn.name)
                 ctx.dbsets[cn.name].update({p: _strip_type(e) for e, p in _DBSET_RE.findall(btxt)})
@@ -575,7 +575,7 @@ def apply_csharp_bridges(
         _apply_minimal_api(ctx, rel, cleaned, nls)
     for mw_t, mw_rel, mw_ln in ctx.gmw:
         if mw_tid := ctx.resolve_mw(mw_rel, mw_t):
-            for ep_id in ctx.eps[:40]:
+            for ep_id in list(ctx.eps)[:40]:
                 ctx.edge(ep_id, mw_tid, "middleware", mw_ln, f"aspnet_middleware:{mw_t}", 0.84)
     for bid, subs in graph.class_impls.items():
         for sid in subs:
