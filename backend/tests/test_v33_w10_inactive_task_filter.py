@@ -357,9 +357,7 @@ async def test_stats_usage_and_benchmark_compare_exclude_soft_deleted_projects(
     assert compare["total_tasks_analyzed"] == 2
     assert {g["model"] for g in compare["groups"]} == {"active-owner-model", "active-sys-model"}
     assert (
-        await rbac_client.get(
-            "/benchmark-lab/compare", params={"project_id": "proj-deleted-owner"}
-        )
+        await rbac_client.get("/benchmark-lab/compare", params={"project_id": "proj-deleted-owner"})
     ).status_code == 403
 
     # 2. Owner sees only proj-active-owner tasks/findings; recycle-bin project count stays intact.
